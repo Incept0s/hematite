@@ -60,6 +60,7 @@ pub enum Action {
     NewObject { conn: String, schema: String, kind: crate::db::ObjKind, table: Option<String> },
     AlterTable { conn: String, schema: String, table: String },
     OpenReports(String),
+    OpenDiagram { conn: String, schema: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -339,6 +340,7 @@ pub enum Tab {
     Sheet(Box<Worksheet>),
     Object(Box<ObjectView>),
     Reports(Box<crate::reports::ReportsView>),
+    Diagram(Box<crate::diagram::DiagramView>),
 }
 
 impl Tab {
@@ -347,6 +349,7 @@ impl Tab {
             Tab::Sheet(w) => w.id,
             Tab::Object(o) => o.id,
             Tab::Reports(r) => r.id,
+            Tab::Diagram(g) => g.id,
         }
     }
 }
@@ -364,6 +367,7 @@ impl TabViewer for State {
             ),
             Tab::Object(o) => (crate::tree::kind_icon(o.obj.kind), o.obj.name.clone(), false, self.conn_name(&o.conn)),
             Tab::Reports(r) => (icon::CHART_BAR, "Reports".to_string(), false, self.conn_name(&r.conn)),
+            Tab::Diagram(g) => (icon::GRAPH, g.schema.clone(), false, self.conn_name(&g.conn)),
         };
         let style = self.ctx.global_style();
         let p = theme::pal(style.visuals.dark_mode);
@@ -388,6 +392,7 @@ impl TabViewer for State {
             Tab::Sheet(w) => w.ui(ui, self),
             Tab::Object(o) => o.ui(ui, self),
             Tab::Reports(r) => r.ui(ui, self),
+            Tab::Diagram(g) => g.ui(ui, self),
         }
     }
 
@@ -620,6 +625,16 @@ impl App {
                         }
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::OpenDiagram { conn, schema } => {
+                    let existing = self.dock.iter_all_tabs().find_map(|(_, t)| match t {
+                        Tab::Diagram(g) if g.conn == conn && g.schema == schema => Some(g.id),
+                        _ => None,
+                    });
+                    match existing {
+                        Some(id) => self.focus_tab(id),
+                        None => self.push_tab(Tab::Diagram(Box::new(crate::diagram::DiagramView::new(conn, schema)))),
+                    }
                 }
                 Action::OpenReports(conn) => {
                     let existing = self.dock.iter_all_tabs().find_map(|(_, t)| match t {
@@ -935,6 +950,7 @@ impl App {
             Tab::Sheet(w) => (w.conn.clone(), w.status_line()),
             Tab::Object(o) => (Some(o.conn.clone()), format!("{}.{}", o.obj.schema, o.obj.name)),
             Tab::Reports(r) => (Some(r.conn.clone()), "Reports".to_string()),
+            Tab::Diagram(g) => (Some(g.conn.clone()), format!("ER diagram of {}", g.schema)),
         }) else {
             return;
         };

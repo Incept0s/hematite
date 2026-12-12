@@ -43,7 +43,7 @@ support is an MCP server only, with no API key inside Hematite.
       over/into/out, variables, call stack
 
 ## 6. Modeling and migration
-- [ ] ER diagram from foreign keys, auto layout, pan/zoom, SVG export
+- [x] ER diagram from foreign keys, auto layout, pan/zoom, SVG export
 - [ ] Schema compare (same or two connections) with an ALTER script
 - [ ] Copy tables and data between connections (type mapping); this is the
       "migration" feature, without translating stored procedures

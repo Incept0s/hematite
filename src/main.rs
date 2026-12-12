@@ -2,6 +2,7 @@ mod app;
 mod chart;
 mod db;
 mod ddl;
+mod diagram;
 mod editor;
 mod export;
 mod grid;

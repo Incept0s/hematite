@@ -409,6 +409,10 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
                 st.actions.push(Action::NewObject { conn: conn.to_string(), schema: schema.to_string(), kind, table: None });
                 ui.close();
             }
+            if kind == ObjKind::Table && ui.button(format!("{}  ER diagram", icon::GRAPH)).clicked() {
+                st.actions.push(Action::OpenDiagram { conn: conn.to_string(), schema: schema.to_string() });
+                ui.close();
+            }
             if kind == ObjKind::Table && ui.button(format!("{}  Import into new table…", icon::UPLOAD_SIMPLE)).clicked() {
                 st.actions.push(Action::Import { conn: conn.to_string(), schema: schema.to_string(), table: None });
                 ui.close();
