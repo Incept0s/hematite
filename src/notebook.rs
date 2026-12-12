@@ -8,7 +8,7 @@ use crate::grid::Grid;
 use crate::sql;
 use crate::theme;
 use egui::RichText;
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -117,7 +117,7 @@ fn markdown(ui: &mut egui::Ui, text: &str) {
         } else if let Some(h) = line.strip_prefix("# ") {
             ui.heading(h);
         } else if let Some(h) = line.strip_prefix("## ").or_else(|| line.strip_prefix("### ")) {
-            ui.label(RichText::new(h).strong().size(16.0));
+            ui.label(RichText::new(h).font(crate::theme::semibold(16.0)));
         } else if let Some(b) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.label(format!("•  {b}"));
         } else if line.trim().is_empty() {
@@ -258,29 +258,29 @@ impl Notebook {
         ui.separator();
         let mut action: Option<(usize, i32)> = None; // (cell, -1 up / 1 down / 0 delete / 2 run)
         egui::ScrollArea::vertical().id_salt(("nb", self.id)).auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD + 4, 4)).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 4)).show(ui, |ui| {
                 let row_h = font * 1.45;
                 for (i, c) in self.cells.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(if c.kind == Kind::Sql { "SQL" } else { "Text" }).small().color(p.muted));
                         if c.kind == Kind::Sql {
-                            if ui.add_enabled(c.task.is_none(), egui::Button::new(icon::PLAY).small()).on_hover_text("Run cell (Ctrl+Enter)").clicked() {
+                            if ui.add_enabled(c.task.is_none(), egui::Button::new(icon::PLAY)).on_hover_text("Run cell (Ctrl+Enter)").clicked() {
                                 action = Some((i, 2));
                             }
-                        } else if ui.small_button(if c.editing { icon::CHECK } else { icon::PENCIL_SIMPLE }).on_hover_text(if c.editing { "Done" } else { "Edit" }).clicked() {
+                        } else if ui.button(if c.editing { icon::CHECK } else { icon::PENCIL_SIMPLE }).on_hover_text(if c.editing { "Done" } else { "Edit" }).clicked() {
                             c.editing = !c.editing;
                         }
                         if c.task.is_some() {
                             ui.spinner();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(icon::TRASH).on_hover_text("Delete cell").clicked() {
+                            if ui.button(icon::TRASH).on_hover_text("Delete cell").clicked() {
                                 action = Some((i, 0));
                             }
-                            if ui.small_button(icon::ARROW_DOWN).clicked() {
+                            if ui.button(icon::ARROW_DOWN).on_hover_text("Move down").clicked() {
                                 action = Some((i, 1));
                             }
-                            if ui.small_button(icon::ARROW_UP).clicked() {
+                            if ui.button(icon::ARROW_UP).on_hover_text("Move up").clicked() {
                                 action = Some((i, -1));
                             }
                         });

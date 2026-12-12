@@ -1,8 +1,9 @@
-//! Look and feel: the desktop's own fonts, one rust accent (the app is named
-//! after an iron oxide), light and dark.
+//! Look and feel: Inter and JetBrains Mono (bundled, so every desktop gets
+//! the same type), Phosphor icons, one rust accent (the app is named after an
+//! iron oxide), light and dark.
 
 use crate::store::{Settings, ThemePref};
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Theme, ThemePreference, Visuals};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme, ThemePreference, Visuals};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -116,7 +117,8 @@ fn font_file(setting: &str, fallback: &str) -> Option<Vec<u8>> {
 /// cmap segments into the surrogate range, which no `char` can hit, so the
 /// icon font can go first, ahead of UI fonts with private-use glyphs of their own.
 fn icon_font() -> Vec<u8> {
-    let mut d = egui_phosphor::Variant::Regular.font_bytes().to_vec();
+    // Bold: at 13-14 px Regular's strokes are thinner than the text's and look faint
+    let mut d = egui_phosphor::Variant::Bold.font_bytes().to_vec();
     let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as usize;
     let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
     for i in 0..be16(&d, 4) {
@@ -145,23 +147,41 @@ fn icon_font() -> Vec<u8> {
     d
 }
 
+/// The family of [`semibold`] text.
+const SEMIBOLD: &str = "semibold";
+
+fn add_font(fonts: &mut FontDefinitions, name: &str, data: FontData, families: &[FontFamily]) {
+    fonts.font_data.insert(name.into(), Arc::new(data));
+    for fam in families {
+        fonts.families.entry(fam.clone()).or_default().insert(0, name.into());
+    }
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let semibold = FontFamily::Name(SEMIBOLD.into());
+    // the desktop's fonts stay as fallbacks for scripts Inter and JetBrains Mono lack
     for (name, setting, fallback, family) in [
         ("ui", "font-name", "sans-serif", FontFamily::Proportional),
         ("mono", "monospace-font-name", "monospace", FontFamily::Monospace),
     ] {
         if let Some(bytes) = font_file(setting, fallback) {
-            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
-            fonts.families.entry(family).or_default().insert(0, name.into());
+            add_font(&mut fonts, name, FontData::from_owned(bytes), &[family]);
         }
     }
+    add_font(&mut fonts, "inter", FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")), &[FontFamily::Proportional]);
+    add_font(&mut fonts, "jetbrains-mono", FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")), &[FontFamily::Monospace]);
+    let rest = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(semibold.clone(), rest);
+    add_font(&mut fonts, "inter-semibold", FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")), std::slice::from_ref(&semibold));
     let icons = FontData::from_owned(icon_font()).tweak(egui::FontTweak { y_offset_factor: 0.1, ..Default::default() });
-    fonts.font_data.insert("phosphor".into(), Arc::new(icons));
-    for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().insert(0, "phosphor".into());
-    }
+    add_font(&mut fonts, "phosphor", icons, &[FontFamily::Proportional, FontFamily::Monospace, semibold]);
     ctx.set_fonts(fonts);
+}
+
+/// Inter SemiBold, for titles and headings.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
 }
 
 /// The system's reduce-motion switch; motion is off when it is on.
@@ -226,11 +246,12 @@ fn visuals(dark: bool) -> Visuals {
         w.expansion = 0.0;
     }
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
-    // fields and buttons keep an edge on white dialogs
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, line);
+    // fields and buttons keep a visible edge (about 2:1), also on white dialogs
+    let edge = if dark { Color32::from_rgb(0x4A, 0x4F, 0x57) } else { Color32::from_rgb(0xBF, 0xC5, 0xCD) };
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, edge);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, line.gamma_multiply(1.4));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, if dark { Color32::from_rgb(0x6B, 0x71, 0x7B) } else { Color32::from_rgb(0x8D, 0x94, 0x9E) });
     v
 }
 
@@ -238,6 +259,14 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
     for theme in [Theme::Light, Theme::Dark] {
         ctx.set_visuals_of(theme, visuals(theme == Theme::Dark));
         ctx.style_mut_of(theme, |st| {
+            st.text_styles = [
+                (TextStyle::Small, FontId::proportional(11.0)),
+                (TextStyle::Body, FontId::proportional(13.0)),
+                (TextStyle::Button, FontId::proportional(13.0)),
+                (TextStyle::Monospace, FontId::monospace(13.0)),
+                (TextStyle::Heading, semibold(18.0)),
+            ]
+            .into();
             st.spacing.item_spacing = egui::vec2(8.0, 6.0);
             st.spacing.button_padding = egui::vec2(10.0, 4.0);
             st.spacing.interact_size.y = 24.0;
@@ -263,6 +292,71 @@ pub fn mono(size: f32) -> egui::FontId {
 pub fn primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
     let p = of(ui);
     ui.add(egui::Button::new(egui::RichText::new(text.into()).color(p.on_accent)).fill(p.accent))
+}
+
+/// Key names as this platform writes them: Cmd for Ctrl on macOS.
+pub fn keys(k: &str) -> String {
+    if cfg!(target_os = "macos") { k.replace("Ctrl", "Cmd") } else { k.to_string() }
+}
+
+/// A menu entry with its shortcut right-aligned and muted.
+pub fn menu_item(ui: &mut egui::Ui, text: &str, shortcut: &str) -> egui::Response {
+    ui.add(egui::Button::new(text).shortcut_text(keys(shortcut)))
+}
+
+/// A menu entry that toggles `on`: a tick in front while on, the shortcut on the right.
+pub fn menu_toggle(ui: &mut egui::Ui, on: &mut bool, text: &str, shortcut: &str) -> egui::Response {
+    let tick = egui::RichText::new(egui_phosphor::bold::CHECK).color(if *on { ui.visuals().text_color() } else { Color32::TRANSPARENT });
+    let mut r = ui.add(egui::Button::new((tick, text)).shortcut_text(keys(shortcut)));
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
+    }
+    r
+}
+
+/// A single-line field with its text centred vertically, level with the labels beside it
+/// (egui puts it at the top, about 2 px above them).
+pub fn line_edit(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
+}
+
+/// A checkbox whose box stays visible (3:1 edge) and fills with the accent when ticked.
+pub fn check(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
+    let label = egui::RichText::new(text).color(ui.visuals().text_color());
+    let ticked = *on;
+    ui.scope(|ui| {
+        toggle_look(ui, ticked);
+        ui.checkbox(on, label)
+    })
+    .inner
+}
+
+/// A radio button styled like [`check`].
+pub fn radio<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, text: &str) -> egui::Response {
+    let label = egui::RichText::new(text).color(ui.visuals().text_color());
+    let picked = *current == value;
+    ui.scope(|ui| {
+        toggle_look(ui, picked);
+        ui.radio_value(current, value, label)
+    })
+    .inner
+}
+
+/// The label keeps its own colour: egui paints label and tick with the same stroke.
+fn toggle_look(ui: &mut egui::Ui, on: bool) {
+    let p = of(ui);
+    let edge = if ui.visuals().dark_mode { Color32::from_rgb(0x6B, 0x71, 0x7B) } else { Color32::from_rgb(0x8D, 0x94, 0x9E) };
+    let w = &mut ui.visuals_mut().widgets;
+    for (v, hovered) in [(&mut w.inactive, false), (&mut w.hovered, true), (&mut w.active, true)] {
+        if on {
+            v.bg_fill = p.accent;
+            v.bg_stroke = Stroke::new(1.0, p.accent);
+            v.fg_stroke = Stroke::new(2.0, p.on_accent);
+        } else {
+            v.bg_stroke = Stroke::new(1.0, if hovered { p.accent } else { edge });
+        }
+    }
 }
 
 /// Focus `r` when a dialog opens. egui leaves focus on the widget behind a
@@ -340,6 +434,8 @@ pub fn dock_style(ui: &egui::Ui) -> egui_dock::Style {
     s.tab_bar.hline_color = line(ui);
     s.tab_bar.corner_radius = CornerRadius::ZERO;
     s.tab_bar.inner_margin = egui::Margin { left: 6, right: 6, top: 4, bottom: 0 };
+    // the overflow scroll bar sat on the tabs and pushed the content down; the wheel still scrolls
+    s.tab_bar.show_scroll_bar_on_overflow = false;
     s.tab.spacing = 2.0;
     s.tab.hline_below_active_tab_name = false;
     let tab = |bg: Color32, text: Color32, outline: Color32| egui_dock::TabInteractionStyle {
@@ -406,10 +502,10 @@ fn parse_buttons(layout: &str) -> (Vec<WinButton>, Vec<WinButton>) {
 /// A round window button in the title bar.
 pub fn window_button(ui: &mut egui::Ui, b: WinButton, maximized: bool) -> egui::Response {
     let (glyph, label) = match b {
-        WinButton::Minimize => (egui_phosphor::regular::MINUS, "Minimize"),
-        WinButton::Maximize if maximized => (egui_phosphor::regular::CORNERS_IN, "Restore"),
-        WinButton::Maximize => (egui_phosphor::regular::CORNERS_OUT, "Maximize"),
-        WinButton::Close => (egui_phosphor::regular::X, "Close"),
+        WinButton::Minimize => (egui_phosphor::bold::MINUS, "Minimize"),
+        WinButton::Maximize if maximized => (egui_phosphor::bold::CORNERS_IN, "Restore"),
+        WinButton::Maximize => (egui_phosphor::bold::CORNERS_OUT, "Maximize"),
+        WinButton::Close => (egui_phosphor::bold::X, "Close"),
     };
     let (rect, r) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
     // the menu bar blanks button fills in its local style; use the app's

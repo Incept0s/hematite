@@ -8,7 +8,7 @@ use crate::db::{Db, DbError, ObjKind, ObjRef, R, Session, Task};
 use crate::sql;
 use crate::theme;
 use egui::{RichText, Sense};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::{BTreeSet, HashMap};
 
 /// Where execution stopped.
@@ -480,12 +480,17 @@ impl DebugView {
         let pad = egui::Margin { left: theme::CONTENT_PAD, right: theme::CONTENT_PAD, top: 0, bottom: theme::CONTENT_PAD };
         egui::Frame::new().inner_margin(pad).show(ui, |ui| ui.columns(2, |cols| {
             let ui = &mut cols[0];
-            ui.label(RichText::new(format!("{}.{}", self.unit.0, self.unit.1)).strong());
+            ui.label(RichText::new(format!("{}.{}", self.unit.0, self.unit.1)).font(crate::theme::semibold(13.0)).strong());
             let scroll = egui::ScrollArea::both().id_salt(("dbg_src", self.id)).auto_shrink([false, false]);
+            // rows as wide as the longest line, so long lines scroll instead of being cut off
+            let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+            let longest = self.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
             scroll.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width().max(60.0 + longest * char_w + 16.0);
                 for (i, text) in self.lines.iter().enumerate() {
                     let line = i + 1;
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(600.0), row_h), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, row_h), Sense::click());
                     if current == Some(line) {
                         ui.painter().rect_filled(rect, 3.0, p.cell_sel);
                         if self.scroll_to == Some(line) {
@@ -506,15 +511,15 @@ impl DebugView {
                 }
             });
             let ui = &mut cols[1];
-            ui.label(RichText::new("Call").strong());
+            ui.label(RichText::new("Call").font(crate::theme::semibold(13.0)).strong());
             ui.add_enabled(!self.running(), egui::TextEdit::multiline(&mut self.call).code_editor().desired_rows(5).desired_width(f32::INFINITY));
             ui.add_space(6.0);
-            ui.label(RichText::new("Watches").strong());
+            ui.label(RichText::new("Watches").font(crate::theme::semibold(13.0)).strong());
             let values: HashMap<String, String> = self.stop.as_ref().map(|s| s.watches.iter().cloned().collect()).unwrap_or_default();
             let mut remove = None;
             for (i, w) in self.watches.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.small_button(icon::X).clicked() {
+                    if ui.small_button(icon::X).on_hover_text("Remove watch").clicked() {
                         remove = Some(i);
                     }
                     ui.label(RichText::new(w).monospace());
@@ -526,7 +531,7 @@ impl DebugView {
             }
             let mut added = false;
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.new_watch)
+                let r = ui.add(crate::theme::line_edit(&mut self.new_watch)
                         // stable id: each added row moves the field, and a position-based id would hand focus to the row's remove button
                         .id(egui::Id::unique(("debug-new-watch", &self.obj.schema, &self.obj.name)))
                         .hint_text("variable name")
@@ -543,13 +548,13 @@ impl DebugView {
                 self.refresh_watches(st);
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("Call stack").strong());
+            ui.label(RichText::new("Call stack").font(crate::theme::semibold(13.0)).strong());
             for f in self.stop.iter().flat_map(|s| s.stack.iter()) {
                 ui.label(RichText::new(f).monospace());
             }
             if !self.output.is_empty() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Output").strong());
+                ui.label(RichText::new("Output").font(crate::theme::semibold(13.0)).strong());
                 for l in &self.output {
                     ui.label(RichText::new(l).monospace());
                 }

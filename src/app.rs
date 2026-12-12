@@ -11,7 +11,7 @@ use crate::worksheet::Worksheet;
 use egui::{Key, Modifiers, RichText};
 use egui_dock::tab_viewer::OnCloseResponse;
 use egui_dock::{DockArea, DockState, TabViewer};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -87,6 +87,8 @@ struct Toast {
 pub struct Confirm {
     pub title: String,
     pub text: String,
+    /// SQL the action runs, shown as code under the text; empty for none.
+    pub code: String,
     /// Label, action, destructive.
     pub buttons: Vec<(String, Action, bool)>,
 }
@@ -239,6 +241,7 @@ impl State {
             self.confirm = Some(Confirm {
                 title: "Uncommitted changes".into(),
                 text: format!("{} has a transaction with uncommitted changes.", self.conn_name(id)),
+                code: String::new(),
                 buttons: vec![
                     ("Commit and disconnect".into(), Action::EndTx { conn: id.into(), commit: true, then_disconnect: true }, false),
                     ("Roll back and disconnect".into(), Action::EndTx { conn: id.into(), commit: false, then_disconnect: true }, true),
@@ -441,6 +444,7 @@ impl TabViewer for State {
             self.confirm = Some(Confirm {
                 title: "Close worksheet?".into(),
                 text: format!("\"{}\" has unsaved changes. They are lost when you close it.", w.title),
+                code: String::new(),
                 buttons: vec![("Close without saving".into(), Action::CloseTab(w.id), true)],
             });
             return OnCloseResponse::Ignore;
@@ -451,6 +455,7 @@ impl TabViewer for State {
             self.confirm = Some(Confirm {
                 title: "Close notebook?".into(),
                 text: format!("\"{}\" has unsaved changes. They are lost when you close it.", n.title()),
+                code: String::new(),
                 buttons: vec![("Close without saving".into(), Action::CloseTab(n.id), true)],
             });
             return OnCloseResponse::Ignore;
@@ -462,6 +467,7 @@ impl TabViewer for State {
             self.confirm = Some(Confirm {
                 title: "Close worksheet?".into(),
                 text: format!("\"{}\" has its own session with uncommitted changes. Closing it rolls them back.", w.title),
+                code: String::new(),
                 buttons: vec![("Roll back and close".into(), Action::CloseTab(w.id), true)],
             });
             return OnCloseResponse::Ignore;
@@ -827,31 +833,32 @@ impl App {
             }
             let p = theme::of(ui);
             ui.label(RichText::new(icon::DATABASE).color(p.accent).size(16.0));
-            ui.menu_button(RichText::new("Hematite").strong(), |ui| {
+            ui.menu_button(RichText::new("Hematite").font(crate::theme::semibold(13.0)).strong(), |ui| {
                 if ui.button("About Hematite").clicked() {
                     self.s.about_open = true;
                 }
-                if ui.button("Settings…\tCtrl+,").clicked() {
+                if theme::menu_item(ui, "Settings…", "Ctrl+,").clicked() {
                     self.s.settings_open = true;
                 }
                 ui.separator();
-                if ui.button("Quit\tCtrl+Q").clicked() {
+                if theme::menu_item(ui, "Quit", "Ctrl+Q").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
             ui.menu_button("File", |ui| {
-                if ui.button("New worksheet\tCtrl+N").clicked() {
+                if theme::menu_item(ui, "New worksheet", "Ctrl+N").clicked() {
                     let conn = self.active_sheet().and_then(|w| w.conn.clone());
                     self.s.actions.push(Action::NewSheet { conn, text: String::new(), path: None });
-                }
-                if ui.button("Git…").clicked() {
-                    self.s.actions.push(Action::OpenGit);
                 }
                 if ui.button("New notebook").clicked() {
                     self.s.actions.push(Action::NewNotebook);
                 }
-                if ui.button("Open SQL file…\tCtrl+O").clicked() {
+                if theme::menu_item(ui, "Open SQL file…", "Ctrl+O").clicked() {
                     self.s.actions.push(Action::OpenFile);
+                }
+                ui.separator();
+                if ui.button("Git…").clicked() {
+                    self.s.actions.push(Action::OpenGit);
                 }
                 ui.separator();
                 if ui.button("New connection…").clicked() {
@@ -862,27 +869,27 @@ impl App {
                 }
             });
             ui.menu_button("View", |ui| {
-                if ui.checkbox(&mut self.s.store.settings.sidebar, "Connections sidebar\tCtrl+B").changed() {
+                if theme::menu_toggle(ui, &mut self.s.store.settings.sidebar, "Connections sidebar", "Ctrl+B").changed() {
                     self.s.store.save_settings();
                 }
-                if ui.button("SQL history\tF8").clicked() {
+                if theme::menu_item(ui, "SQL history", "F8").clicked() {
                     self.s.history_open = true;
                 }
                 ui.separator();
                 let mut theme = self.s.store.settings.theme;
-                ui.radio_value(&mut theme, ThemePref::System, "Follow system");
-                ui.radio_value(&mut theme, ThemePref::Light, "Light");
-                ui.radio_value(&mut theme, ThemePref::Dark, "Dark");
+                theme::radio(ui, &mut theme, ThemePref::System, "Follow system");
+                theme::radio(ui, &mut theme, ThemePref::Light, "Light");
+                theme::radio(ui, &mut theme, ThemePref::Dark, "Dark");
                 if theme != self.s.store.settings.theme {
                     self.s.store.settings.theme = theme;
                     theme::apply(ui.ctx(), &self.s.store.settings);
                     self.s.store.save_settings();
                 }
                 ui.separator();
-                if ui.button("Larger editor text\tCtrl++").clicked() {
+                if theme::menu_item(ui, "Larger editor text", "Ctrl++").clicked() {
                     self.s.store.settings.editor_font = (self.s.store.settings.editor_font + 1.0).min(28.0);
                 }
-                if ui.button("Smaller editor text\tCtrl+-").clicked() {
+                if theme::menu_item(ui, "Smaller editor text", "Ctrl+-").clicked() {
                     self.s.store.settings.editor_font = (self.s.store.settings.editor_font - 1.0).max(9.0);
                 }
             });
@@ -992,7 +999,7 @@ impl App {
         let p = theme::of(ui);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(RichText::new("Connections").strong().color(p.muted));
+            ui.label(RichText::new("Connections").font(crate::theme::semibold(13.0)).strong().color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let more = ui.add(egui::Button::new(icon::DOTS_THREE).frame_when_inactive(false)).on_hover_text("More");
                 egui::Popup::menu(&more).show(|ui| {
@@ -1013,7 +1020,7 @@ impl App {
         });
         ui.add_space(4.0);
         ui.add(
-            egui::TextEdit::singleline(&mut self.s.tree_filter)
+            crate::theme::line_edit(&mut self.s.tree_filter)
                 .hint_text(format!("{}  Filter objects", icon::MAGNIFYING_GLASS))
                 .margin(egui::Margin::symmetric(8, 5))
                 .desired_width(f32::INFINITY),
@@ -1113,6 +1120,15 @@ impl App {
         }
         self.password_ui(ctx);
         self.confirm_ui(ctx);
+        // Escape closes the topmost utility window, one per press
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) {
+            for open in [&mut self.s.about_open, &mut self.s.shortcuts_open, &mut self.s.history_open, &mut self.s.settings_open] {
+                if *open {
+                    *open = false;
+                    break;
+                }
+            }
+        }
         self.history_ui(ctx);
         self.settings_ui(ctx);
         self.shortcuts_ui(ctx);
@@ -1181,7 +1197,7 @@ impl App {
             let mut dialect = d.cfg.dialect();
             egui::Grid::new("conn_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut d.cfg.name).hint_text("e.g. Sales reporting").desired_width(300.0));
+                ui.add(crate::theme::line_edit(&mut d.cfg.name).hint_text("e.g. Sales reporting").desired_width(f32::INFINITY));
                 ui.end_row();
                 ui.label("Database");
                 ui.horizontal(|ui| {
@@ -1191,30 +1207,31 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("User");
-                ui.add(egui::TextEdit::singleline(&mut d.cfg.params.user).desired_width(300.0));
+                ui.add(crate::theme::line_edit(&mut d.cfg.params.user).desired_width(f32::INFINITY));
                 ui.end_row();
                 let external = dialect == Dialect::Oracle && d.cfg.params.external_auth;
                 ui.label("Password");
-                ui.add_enabled(!external, egui::TextEdit::singleline(&mut d.password).password(true).desired_width(300.0));
+                ui.add_enabled(!external, crate::theme::line_edit(&mut d.password).password(true).desired_width(f32::INFINITY));
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut d.cfg.save_password, "Save password in the keyring");
+                theme::check(ui, &mut d.cfg.save_password, "Save password in the keyring");
                 ui.end_row();
                 let custom = !d.cfg.params.connect_string.trim().is_empty();
                 ui.label("Host");
-                ui.add_enabled(!custom, egui::TextEdit::singleline(&mut d.cfg.params.host).desired_width(300.0));
+                ui.add_enabled(!custom, crate::theme::line_edit(&mut d.cfg.params.host).desired_width(f32::INFINITY));
                 ui.end_row();
                 ui.label("Port");
                 let mut port = d.cfg.params.port.to_string();
-                if ui.add_enabled(!custom, egui::TextEdit::singleline(&mut port).desired_width(80.0)).changed() {
+                if ui.add_enabled(!custom, crate::theme::line_edit(&mut port).desired_width(80.0)).changed() {
                     d.cfg.params.port = port.trim().parse().unwrap_or(d.cfg.params.port);
                 }
                 ui.end_row();
                 if dialect == Dialect::Oracle {
                     ui.label(if d.cfg.params.use_sid { "SID" } else { "Service name" });
-                    ui.horizontal(|ui| {
-                        ui.add_enabled(!custom, egui::TextEdit::singleline(&mut d.cfg.params.service).desired_width(200.0));
-                        ui.add_enabled(!custom, egui::Checkbox::new(&mut d.cfg.params.use_sid, "SID"));
+                    // right to left: the field takes what the checkbox leaves, so it ends with the others
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(!custom, |ui| theme::check(ui, &mut d.cfg.params.use_sid, "SID"));
+                        ui.add_enabled(!custom, crate::theme::line_edit(&mut d.cfg.params.service).desired_width(ui.available_width()));
                     });
                     ui.end_row();
                     ui.label("Role");
@@ -1227,26 +1244,26 @@ impl App {
                         });
                     ui.end_row();
                     ui.label("Login");
-                    ui.checkbox(&mut d.cfg.params.external_auth, "OS or Kerberos user (sqlnet.ora), no password");
+                    theme::check(ui, &mut d.cfg.params.external_auth, "OS or Kerberos user (sqlnet.ora), no password");
                     ui.end_row();
                     ui.label("Licensed");
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut d.cfg.diagnostics_pack, "Diagnostics Pack");
-                        ui.checkbox(&mut d.cfg.tuning_pack, "Tuning Pack");
+                        theme::check(ui, &mut d.cfg.diagnostics_pack, "Diagnostics Pack");
+                        theme::check(ui, &mut d.cfg.tuning_pack, "Tuning Pack");
                     })
                     .response
                     .on_hover_text("Turns on AWR, ASH and SQL Monitor reports. Only tick what your site has licensed.");
                     ui.end_row();
                     ui.label("Wallet");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.cfg.params.wallet)
-                                .hint_text("optional: cloud wallet .zip or folder")
-                                .desired_width(220.0),
-                        );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(d.wallet_pick.is_none(), egui::Button::new("Browse…")).clicked() {
                             d.wallet_pick = Some(Task::spawn(ctx, || Ok(rfd::FileDialog::new().add_filter("Wallet", &["zip"]).pick_file())));
                         }
+                        ui.add(
+                            crate::theme::line_edit(&mut d.cfg.params.wallet)
+                                .hint_text("optional: cloud wallet .zip or folder")
+                                .desired_width(ui.available_width()),
+                        );
                     });
                     ui.end_row();
                     if !d.aliases.1.is_empty() {
@@ -1265,7 +1282,7 @@ impl App {
                     }
                 } else {
                     ui.label("Database");
-                    ui.add_enabled(!custom, egui::TextEdit::singleline(&mut d.cfg.params.service).desired_width(300.0));
+                    ui.add_enabled(!custom, crate::theme::line_edit(&mut d.cfg.params.service).desired_width(f32::INFINITY));
                     ui.end_row();
                     ui.label("Encryption");
                     let tls_label = |t: Tls| match t {
@@ -1282,17 +1299,17 @@ impl App {
                 }
                 ui.label("Connect string");
                 ui.add(
-                    egui::TextEdit::singleline(&mut d.cfg.params.connect_string)
+                    crate::theme::line_edit(&mut d.cfg.params.connect_string)
                         .hint_text(match dialect {
                             Dialect::Oracle => "optional: TNS alias, EZConnect or descriptor",
                             Dialect::Postgres => "optional: postgresql:// URI",
                             Dialect::MySql => "optional: mysql:// URL",
                         })
-                        .desired_width(300.0),
+                        .desired_width(f32::INFINITY),
                 );
                 ui.end_row();
                 ui.label("Transactions");
-                ui.checkbox(&mut d.cfg.autocommit, "Auto-commit every statement");
+                theme::check(ui, &mut d.cfg.autocommit, "Auto-commit every statement");
                 ui.end_row();
                 ui.label("Colour");
                 ui.horizontal(|ui| {
@@ -1411,13 +1428,14 @@ impl App {
         theme::modal("password", ctx).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.heading("Password");
-            ui.label(name);
-            let r = ui.add(egui::TextEdit::singleline(&mut pp.password).password(true).desired_width(f32::INFINITY));
+            ui.label(RichText::new(name).weak());
+            ui.add_space(8.0);
+            let r = ui.add(crate::theme::line_edit(&mut pp.password).password(true).desired_width(f32::INFINITY));
             theme::autofocus(ui, &r);
             if theme::submitted(ui, &r) {
                 ok = true;
             }
-            ui.checkbox(&mut pp.save, "Save password in the keyring");
+            theme::check(ui, &mut pp.save, "Save password in the keyring");
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::primary(ui, "Connect").clicked() {
@@ -1457,6 +1475,17 @@ impl App {
             ui.heading(&c.title);
             ui.add_space(4.0);
             ui.label(&c.text);
+            if !c.code.is_empty() {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&c.code).monospace());
+                    });
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1497,7 +1526,7 @@ impl App {
         egui::Window::new("SQL history").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).default_size([720.0, 460.0]).show(ctx, |ui| {
             let p = theme::of(ui);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.s.history_filter).hint_text("Search").desired_width(280.0));
+                ui.add(crate::theme::line_edit(&mut self.s.history_filter).hint_text("Search").desired_width(280.0));
                 ui.label(RichText::new(format!("{} statements", self.s.store.history.len())).color(p.muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Clear history").clicked() {
@@ -1563,16 +1592,16 @@ impl App {
                 ui.add(egui::DragValue::new(&mut st.editor_font).range(9.0..=28.0).speed(0.25));
                 ui.end_row();
                 ui.label("Show NULL as");
-                ui.add(egui::TextEdit::singleline(&mut st.null_text).desired_width(120.0));
+                ui.add(crate::theme::line_edit(&mut st.null_text).desired_width(120.0));
                 ui.end_row();
                 ui.label("DBMS_OUTPUT");
-                ui.checkbox(&mut st.capture_output, "Capture for new connections");
+                theme::check(ui, &mut st.capture_output, "Capture for new connections");
                 ui.end_row();
                 ui.label("SQLcl");
-                ui.add(egui::TextEdit::singleline(&mut st.sqlcl).hint_text("empty: use the PATH").desired_width(220.0));
+                ui.add(crate::theme::line_edit(&mut st.sqlcl).hint_text("empty: use the PATH").desired_width(220.0));
                 ui.end_row();
                 ui.label("TNS_ADMIN folder");
-                ui.add(egui::TextEdit::singleline(&mut st.tns_admin).hint_text("tnsnames.ora, sqlnet.ora").desired_width(220.0))
+                ui.add(crate::theme::line_edit(&mut st.tns_admin).hint_text("tnsnames.ora, sqlnet.ora").desired_width(220.0))
                     .on_hover_text("Used when the Oracle client starts; restart Hematite after changing it.");
                 ui.end_row();
             });
@@ -1580,8 +1609,8 @@ impl App {
             ui.separator();
             let p = theme::of(ui);
             let up = &mut self.s.updater;
-            ui.label(RichText::new("Updates").strong());
-            ui.checkbox(&mut st.update_check, "Check for a new version every 12 hours");
+            ui.label(RichText::new("Updates").font(crate::theme::semibold(13.0)).strong());
+            theme::check(ui, &mut st.update_check, "Check for a new version every 12 hours");
             ui.horizontal(|ui| {
                 ui.label(format!("This is Hematite {}.", crate::update::CURRENT));
                 if ui.add_enabled(!up.busy(), egui::Button::new("Check now")).clicked() {
@@ -1642,7 +1671,7 @@ impl App {
                     ("Ctrl+C in a grid", "Copy selected cells"),
                     ("Double-click a cell", "Edit (table data) or view value"),
                 ] {
-                    ui.label(RichText::new(k).monospace());
+                    ui.label(RichText::new(theme::keys(k)).monospace());
                     ui.label(what);
                     ui.end_row();
                 }
@@ -1657,10 +1686,25 @@ impl App {
         }
         let mut open = true;
         egui::Window::new("About").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            let p = theme::of(ui);
+            // ~ for the home folder, as people write it
+            let short = |path: PathBuf| match path.strip_prefix(store::home()) {
+                Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+                Err(_) => path.display().to_string(),
+            };
             ui.heading(format!("Hematite {}", env!("CARGO_PKG_VERSION")));
-            ui.label("SQL workbench for Oracle and PostgreSQL, written in Rust with egui.");
-            ui.label(format!("Settings: {}", store::config_dir().display()));
-            ui.label(format!("Data: {}", store::data_dir().display()));
+            ui.label("SQL workbench for Oracle, PostgreSQL and MySQL, written in Rust with egui.");
+            ui.hyperlink_to("github.com/Incept0s/hematite", "https://github.com/Incept0s/hematite");
+            ui.add_space(8.0);
+            egui::Grid::new("about_paths").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                for (what, path) in [("Settings", store::config_dir()), ("Data", store::data_dir())] {
+                    ui.label(RichText::new(what).color(p.muted));
+                    ui.add(egui::Label::new(RichText::new(short(path)).monospace()).extend());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Fonts: Inter and JetBrains Mono (SIL Open Font License 1.1). Icons: Phosphor (MIT).").small().weak());
         });
         self.s.about_open = open;
     }
@@ -1726,7 +1770,7 @@ impl App {
             ui.add_space(ui.available_height() * 0.35);
             ui.label(RichText::new(icon::FILE_SQL).size(36.0).color(p.muted));
             ui.add_space(8.0);
-            ui.label(RichText::new("No worksheet open").size(17.0).strong());
+            ui.label(RichText::new("No worksheet open").font(theme::semibold(17.0)));
             ui.label(RichText::new("Open one to write and run SQL, or double-click an object in the sidebar.").color(p.muted));
             ui.add_space(12.0);
             if theme::primary(ui, format!("{}  New worksheet", icon::PLUS)).clicked() {
@@ -1759,6 +1803,7 @@ impl App {
         self.s.confirm = Some(Confirm {
             title: "Quit with uncommitted changes?".into(),
             text: format!("These connections have changes that are not committed: {}.", pending.join(", ")),
+            code: String::new(),
             buttons: vec![
                 ("Commit and quit".into(), Action::Quit { commit: true }, false),
                 ("Roll back and quit".into(), Action::Quit { commit: false }, true),

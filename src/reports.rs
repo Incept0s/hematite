@@ -9,7 +9,7 @@ use crate::grid::Grid;
 use crate::sql::{self, Dialect};
 use crate::theme;
 use egui::RichText;
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use serde::{Deserialize, Serialize};
 
 /// Oracle option packs a report needs a licence for.
@@ -360,7 +360,7 @@ impl ReportsView {
             ui.allocate_ui_with_layout(egui::vec2(240.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::ScrollArea::vertical().id_salt(("reports_list", self.id)).show(ui, |ui| {
                     for cat in [DBA, PERF, DICT] {
-                        ui.label(RichText::new(cat).strong().color(p.muted));
+                        ui.label(RichText::new(cat).font(crate::theme::semibold(13.0)).strong().color(p.muted));
                         for (i, b) in BUILTIN.iter().enumerate().filter(|(_, b)| b.cat == cat) {
                             if b.sql(d).is_none() {
                                 continue;
@@ -381,7 +381,7 @@ impl ReportsView {
                         }
                         ui.add_space(6.0);
                     }
-                    ui.label(RichText::new("My reports").strong().color(p.muted));
+                    ui.label(RichText::new("My reports").font(crate::theme::semibold(13.0)).strong().color(p.muted));
                     let mut delete = None;
                     for i in 0..self.user.len() {
                         let resp = ui.add(egui::Button::selectable(self.sel == Some(Sel::User(i)), &self.user[i].name));
@@ -423,7 +423,7 @@ impl ReportsView {
             ui.heading(if idx.is_some() { "Edit report" } else { "New report" });
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut r.name).desired_width(300.0));
+                ui.add(crate::theme::line_edit(&mut r.name).desired_width(300.0));
             });
             ui.label("Query (first column labels the chart, numeric columns are its series)");
             ui.add(egui::TextEdit::multiline(&mut r.sql).code_editor().desired_rows(10).desired_width(f32::INFINITY));
@@ -467,8 +467,9 @@ impl ReportsView {
             return;
         }
         let Some(sel) = self.sel else {
-            ui.add_space(24.0);
-            ui.label(RichText::new("Choose a report on the left.").color(p.muted));
+            // same empty state as the results pane
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Choose a report on the left.").color(p.muted)));
             return;
         };
         let (title, act) = match sel {
@@ -501,7 +502,7 @@ impl ReportsView {
         if let Some((t, body)) = &self.text {
             let mut close = false;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(t).strong());
+                ui.label(RichText::new(t).font(crate::theme::semibold(13.0)).strong());
                 close = ui.button("Close").clicked();
             });
             egui::ScrollArea::both().id_salt(("report_text", self.id)).show(ui, |ui| {
@@ -535,7 +536,8 @@ impl ReportsView {
                 {
                     st.confirm = Some(Confirm {
                         title: "End this session?".into(),
-                        text: format!("Hematite runs:\n{sql}\nIts open transaction is rolled back."),
+                        text: "Hematite runs the statement below. The session's open transaction is rolled back.".into(),
+                        code: sql.clone(),
                         buttons: vec![("End session".into(), Action::RunSql { conn: self.conn.clone(), sql, refresh: None }, true)],
                     });
                 }
@@ -625,20 +627,20 @@ impl ReportsView {
     }
 
     fn data_pump_form(ui: &mut egui::Ui, dp: &mut DataPump, note: &mut Option<Task<String>>, conn: &str, st: &mut State) {
-        ui.label(RichText::new(if dp.export { "Export a schema with Data Pump" } else { "Import a dump file with Data Pump" }).strong());
+        ui.label(RichText::new(if dp.export { "Export a schema with Data Pump" } else { "Import a dump file with Data Pump" }).font(crate::theme::semibold(13.0)).strong());
         egui::Grid::new(("dp", conn)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Directory object");
-            ui.text_edit_singleline(&mut dp.dir);
+            ui.add(crate::theme::line_edit(&mut dp.dir));
             ui.end_row();
             ui.label("Dump file");
-            ui.text_edit_singleline(&mut dp.file);
+            ui.add(crate::theme::line_edit(&mut dp.file));
             ui.end_row();
             ui.label("Schema");
-            ui.text_edit_singleline(&mut dp.schema);
+            ui.add(crate::theme::line_edit(&mut dp.schema));
             ui.end_row();
             if !dp.export {
                 ui.label("Into schema");
-                ui.add(egui::TextEdit::singleline(&mut dp.remap_to).hint_text("optional: remap to another schema"));
+                ui.add(crate::theme::line_edit(&mut dp.remap_to).hint_text("optional: remap to another schema"));
                 ui.end_row();
             }
         });
