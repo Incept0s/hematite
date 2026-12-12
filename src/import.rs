@@ -187,13 +187,13 @@ fn col_name(raw: &str, i: usize, d: Dialect) -> String {
     }
 }
 
-fn numeric_type(ty: &str) -> bool {
+pub fn numeric_type(ty: &str) -> bool {
     let t = ty.to_uppercase();
     ["NUMBER", "INT", "DEC", "NUMERIC", "FLOAT", "DOUBLE", "REAL", "SERIAL", "BINARY_"].iter().any(|k| t.contains(k))
 }
 
 /// One INSERT for a batch of rows; Oracle has no multi-row VALUES, so INSERT ALL.
-fn insert_sql(target: &str, cols: &[Col], rows: &[Vec<Cell>], d: Dialect) -> String {
+pub fn insert_sql(target: &str, cols: &[Col], rows: &[Vec<Cell>], d: Dialect) -> String {
     let names = cols.iter().map(|c| sql::ident(&c.name, d)).collect::<Vec<_>>().join(", ");
     let values = |r: &Vec<Cell>| r.iter().zip(cols).map(|(v, c)| export::sql_value(v, c, d)).collect::<Vec<_>>().join(", ");
     match d {

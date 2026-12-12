@@ -62,6 +62,7 @@ pub enum Action {
     OpenReports(String),
     OpenDiagram { conn: String, schema: String },
     OpenCompare { conn: String, schema: String },
+    CopyTable { conn: String, obj: ObjRef },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -121,6 +122,7 @@ pub struct State {
     tree_filter: String,
     import: Option<crate::import::ImportDlg>,
     ddl: Option<crate::ddl::DdlDlg>,
+    copy: Option<crate::copy::CopyDlg>,
 }
 
 pub fn next_id() -> u64 {
@@ -158,7 +160,7 @@ impl State {
         self.conns.get(id).is_some_and(|l| l.connecting.is_some())
     }
 
-    fn params(&self, id: &str) -> Option<ConnectParams> {
+    pub fn params(&self, id: &str) -> Option<ConnectParams> {
         let cfg = self.store.conn(id)?;
         let mut p = cfg.params.clone();
         p.dialect = Some(cfg.dialect());
@@ -484,6 +486,7 @@ impl App {
             file_task: None,
             import: None,
             ddl: None,
+            copy: None,
             tree_filter: String::new(),
         };
         let win_buttons = theme::window_buttons();
@@ -630,6 +633,9 @@ impl App {
                         }
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::CopyTable { conn, obj } => {
+                    self.s.copy = Some(crate::copy::CopyDlg::new(conn, obj));
                 }
                 Action::OpenCompare { conn, schema } => {
                     self.push_tab(Tab::Compare(Box::new(crate::diff::CompareView::new(conn, schema))));
@@ -1007,6 +1013,11 @@ impl App {
             && dlg.ui(ctx, &mut self.s)
         {
             self.s.ddl = Some(dlg);
+        }
+        if let Some(mut dlg) = self.s.copy.take()
+            && dlg.ui(ctx, &mut self.s)
+        {
+            self.s.copy = Some(dlg);
         }
         self.password_ui(ctx);
         self.confirm_ui(ctx);

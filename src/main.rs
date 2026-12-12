@@ -1,5 +1,6 @@
 mod app;
 mod chart;
+mod copy;
 mod db;
 mod ddl;
 mod diagram;

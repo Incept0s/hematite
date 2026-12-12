@@ -478,6 +478,9 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
         if kind == ObjKind::Table && ui.button(format!("{}  New index…", icon::LIST_NUMBERS)).clicked() {
             st.actions.push(Action::NewObject { conn: conn.to_string(), schema: schema.to_string(), kind: ObjKind::Index, table: Some(name.to_string()) });
         }
+        if kind == ObjKind::Table && ui.button(format!("{}  Copy to…", icon::COPY_SIMPLE)).clicked() {
+            st.actions.push(Action::CopyTable { conn: conn.to_string(), obj: obj.clone() });
+        }
         if kind == ObjKind::Table && ui.button(format!("{}  Import data…", icon::UPLOAD_SIMPLE)).clicked() {
             st.actions.push(Action::Import { conn: conn.to_string(), schema: schema.to_string(), table: Some(name.to_string()) });
         }
