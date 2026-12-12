@@ -7,7 +7,7 @@ use crate::sql::Dialect;
 use crate::theme;
 use egui::{Align, Event, Key, Layout, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -380,13 +380,14 @@ impl Grid {
         let ncols = self.table.cols.len();
         let header_bg = |ui: &egui::Ui| {
             let r = ui.max_rect().expand2(egui::vec2(4.0, 0.0));
-            ui.painter().rect_filled(r, 0.0, ui.visuals().faint_bg_color);
+            // the panel colour, not the stripe colour, so the header never reads as a row
+            ui.painter().rect_filled(r, 0.0, ui.visuals().panel_fill);
             ui.painter().hline(r.x_range(), r.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
         };
         let table = tb.header(row_h + 4.0, |mut h| {
             h.col(|ui| {
                 header_bg(ui);
-                ui.label(RichText::new("#").color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new("#").color(p.muted)));
             });
             for c in hidden..ncols {
                 h.col(|ui| {
@@ -398,7 +399,7 @@ impl Grid {
                         _ => String::new(),
                     };
                     let r = ui
-                        .add(egui::Label::new(RichText::new(format!("{}{arrow}", col.name)).strong()).sense(Sense::click()).truncate())
+                        .add(egui::Label::new(RichText::new(format!("{}{arrow}", col.name)).font(crate::theme::semibold(13.0)).strong()).sense(Sense::click()).truncate())
                         .on_hover_text(if col.ty.is_empty() { "Click to sort".to_string() } else { format!("{}\nClick to sort", col.ty) });
                     if r.clicked() {
                         sort_click = Some(c);
@@ -458,7 +459,7 @@ impl Grid {
                         }
                         if is_editing {
                             let Some((_, _, buf, first)) = editing.as_mut() else { return };
-                            let te = ui.add(egui::TextEdit::singleline(buf).font(font.clone()).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
+                            let te = ui.add(crate::theme::line_edit(buf).font(font.clone()).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
                             if *first {
                                 te.request_focus();
                                 *first = false;
@@ -714,10 +715,10 @@ impl ExportDlg {
             ui.set_width(380.0);
             ui.heading("Export rows");
             let more = if grid.more { " Only the rows fetched so far are exported; use Fetch all first for everything." } else { "" };
-            ui.label(format!("{} rows, with the current filter and sort.{more}", grid.order.len()));
-            ui.add_space(6.0);
+            ui.label(RichText::new(format!("{} rows, with the current filter and sort.{more}", grid.order.len())).weak());
+            ui.add_space(8.0);
             for f in Format::ALL {
-                ui.radio_value(&mut self.format, f, f.label());
+                theme::radio(ui, &mut self.format, f, f.label());
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {

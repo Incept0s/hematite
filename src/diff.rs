@@ -8,7 +8,7 @@ use crate::ddl::ColDef;
 use crate::sql::{self, Dialect};
 use crate::theme;
 use egui::RichText;
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::BTreeMap;
 
 const SCHEMA: &str = "\u{1}SCHEMA\u{1}";
@@ -356,7 +356,7 @@ impl CompareView {
                             ui.selectable_value(conn, id.clone(), name);
                         }
                     });
-                    ui.add(egui::TextEdit::singleline(schema).hint_text("schema").desired_width(200.0));
+                    ui.add(crate::theme::line_edit(schema).hint_text("schema").desired_width(200.0));
                     ui.end_row();
                 }
             });
@@ -384,7 +384,7 @@ impl CompareView {
             egui::ScrollArea::vertical().id_salt(("cmp_list", self.id)).max_height(h * 0.3).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new(("cmp_items", self.id)).num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                     for (i, it) in self.items.iter().enumerate() {
-                        ui.checkbox(&mut self.picked[i], "");
+                        theme::check(ui, &mut self.picked[i], "");
                         ui.label(RichText::new(&it.kind).color(p.muted));
                         if ui.selectable_label(self.selected == Some(i), &it.name).clicked() {
                             self.selected = Some(i);
@@ -403,7 +403,7 @@ impl CompareView {
             if let Some(it) = self.selected.and_then(|i| self.items.get(i)) {
                 ui.columns(2, |cols| {
                     for (c, (title, text)) in cols.iter_mut().zip([("Source", &it.left), ("Target", &it.right)]) {
-                        c.label(RichText::new(title).strong());
+                        c.label(RichText::new(title).font(crate::theme::semibold(13.0)).strong());
                         egui::ScrollArea::both().id_salt((title, self.id)).max_height(h * 0.3).show(c, |ui| {
                             ui.add(egui::TextEdit::multiline(&mut text.as_str()).code_editor().desired_width(f32::INFINITY));
                         });
@@ -413,7 +413,7 @@ impl CompareView {
             }
             let text = script(&self.items, &self.picked, d, self.tgt_schema.trim());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Script for the target").strong());
+                ui.label(RichText::new("Script for the target").font(crate::theme::semibold(13.0)).strong());
                 if ui.button(format!("{}  Open in worksheet", icon::FILE_SQL)).clicked() {
                     st.actions.push(Action::NewSheet { conn: Some(self.tgt_conn.clone()), text: text.clone(), path: None });
                 }

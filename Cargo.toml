@@ -1,6 +1,6 @@
 [package]
 name = "hematite"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "SQL workbench for Oracle, PostgreSQL and MySQL"
 repository = "https://github.com/Incept0s/hematite"
@@ -12,7 +12,7 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 egui = "0.38"
 egui_extras = { version = "0.38", default-features = false }
 egui_dock = { version = "0.23", features = ["serde"] }
-egui-phosphor = "0.15"
+egui-phosphor = { version = "0.15", default-features = false, features = ["bold"] }
 oracle = "0.6"
 postgres = "0.19"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }

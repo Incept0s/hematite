@@ -9,7 +9,7 @@ use crate::sql::{self, Dialect, Tok};
 use crate::store::HistoryItem;
 use crate::theme;
 use egui::{Key, Modifiers, RichText};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -84,6 +84,8 @@ pub struct Worksheet {
     script: String,
     output: String,
     output_unread: bool,
+    /// Width the toolbar needs with its labels; narrower windows get icons only.
+    toolbar_full_w: f32,
     plan: Option<Grid>,
     plan_task: Option<(usize, Task<Table>)>,
     pane: Pane,
@@ -327,6 +329,7 @@ impl Worksheet {
             script: String::new(),
             output: String::new(),
             output_unread: false,
+            toolbar_full_w: 0.0,
             plan: None,
             plan_task: None,
             pane: Pane::Results,
@@ -818,10 +821,12 @@ impl Worksheet {
     fn toolbar(&mut self, ui: &mut egui::Ui, st: &mut State) {
         let p = theme::of(ui);
         let running = self.run.is_some();
-        ui.horizontal_wrapped(|ui| {
+        let compact = self.toolbar_full_w > ui.available_width();
+        let label = |glyph: &str, text: &str| if compact { glyph.to_string() } else { format!("{glyph}  {text}") };
+        let bar = ui.horizontal(|ui| {
             let name = self.conn.as_deref().map(|c| st.conn_name(c)).unwrap_or_else(|| "Choose connection".into());
             let before = self.conn.clone();
-            egui::ComboBox::from_id_salt(("sheet_conn", self.id)).selected_text(format!("{}  {name}", icon::DATABASE)).width(200.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("sheet_conn", self.id)).selected_text(format!("{}  {name}", icon::DATABASE)).width(if compact { 150.0 } else { 200.0 }).show_ui(ui, |ui| {
                 for c in &st.store.conns {
                     ui.selectable_value(&mut self.conn, Some(c.id.clone()), &c.name);
                 }
@@ -834,7 +839,7 @@ impl Worksheet {
             if let Some(c) = self.conn.clone() {
                 let own = c.contains('#');
                 let pending = st.conns.get(&c).is_some_and(|l| l.tx_pending);
-                let toggle = egui::Button::selectable(own, icon::ARROWS_SPLIT);
+                let toggle = egui::Button::new(icon::ARROWS_SPLIT).selected(own);
                 let tip = if pending {
                     "Own session: commit or roll back first"
                 } else {
@@ -861,10 +866,10 @@ impl Worksheet {
             if run_btn.on_hover_text("Run statement at cursor or selection (Ctrl+Enter)").clicked() {
                 self.start_run(st, false);
             }
-            if ui.add_enabled(!running, egui::Button::new(format!("{}  Script", icon::FAST_FORWARD))).on_hover_text("Run as script (F5)").clicked() {
+            if ui.add_enabled(!running, egui::Button::new(label(icon::FAST_FORWARD, "Script"))).on_hover_text("Run as script (F5)").clicked() {
                 self.start_run(st, true);
             }
-            if ui.add_enabled(!running, egui::Button::new(format!("{}  Explain", icon::TREE_STRUCTURE))).on_hover_text("Explain plan (F10)").clicked() {
+            if ui.add_enabled(!running, egui::Button::new(label(icon::TREE_STRUCTURE, "Explain"))).on_hover_text("Explain plan (F10)").clicked() {
                 self.explain(st, false);
             }
             if ui
@@ -891,18 +896,19 @@ impl Worksheet {
             }
             ui.separator();
             let pending = self.conn.as_deref().and_then(|c| st.conns.get(c)).is_some_and(|l| l.tx_pending);
-            let commit = egui::Button::new(if pending { RichText::new(format!("{}  Commit", icon::CHECK)).color(p.warn) } else { RichText::new(format!("{}  Commit", icon::CHECK)) });
+            let commit_text = RichText::new(label(icon::CHECK, "Commit"));
+            let commit = egui::Button::new(if pending { commit_text.color(p.warn) } else { commit_text });
             if ui.add_enabled(connected, commit).on_hover_text("Commit (F11)").clicked() {
                 self.end_tx(st, true);
             }
-            if ui.add_enabled(connected, egui::Button::new(format!("{}  Rollback", icon::ARROW_COUNTER_CLOCKWISE))).on_hover_text("Roll back (F12)").clicked() {
+            if ui.add_enabled(connected, egui::Button::new(label(icon::ARROW_COUNTER_CLOCKWISE, "Rollback"))).on_hover_text("Roll back (F12)").clicked() {
                 self.end_tx(st, false);
             }
             if let Some(c) = self.conn.clone()
                 && let Some(live) = st.conns.get_mut(&c)
             {
                 let mut ac = live.autocommit;
-                if ui.checkbox(&mut ac, "Auto-commit").on_hover_text("Commit after every statement").changed() {
+                if theme::check(ui, &mut ac, "Auto-commit").on_hover_text("Commit after every statement").changed() {
                     live.autocommit = ac;
                     if let Some(s) = &live.main {
                         s.run(&st.ctx, move |db| {
@@ -925,7 +931,23 @@ impl Worksheet {
             if ui.button(icon::FOLDER_OPEN).on_hover_text("Open file (Ctrl+O)").clicked() {
                 st.actions.push(Action::OpenFile);
             }
+            // what the buttons took (the row's own rect always spans the whole width)
+            ui.cursor().min.x - ui.max_rect().min.x - ui.spacing().item_spacing.x
         });
+        // while compact, add back what the dropped labels would take
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let labels: f32 = if compact {
+            ["Script", "Explain", "Commit", "Rollback"]
+                .iter()
+                .map(|t| ui.fonts_mut(|f| f.layout_no_wrap(format!("  {t}"), font.clone(), egui::Color32::WHITE).size().x))
+                .sum()
+        } else {
+            0.0
+        };
+        self.toolbar_full_w = bar.inner + labels;
+        if (self.toolbar_full_w > ui.available_width()) != compact {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn results_ui(&mut self, ui: &mut egui::Ui, st: &mut State) {
@@ -965,7 +987,7 @@ impl Worksheet {
                         if ui.button(icon::EXPORT).on_hover_text("Export").clicked() {
                             self.export = Some((self.active_result, ExportDlg::default()));
                         }
-                        if ui.add(egui::Button::selectable(rt.chart.is_some(), icon::CHART_BAR)).on_hover_text("Chart: first column as labels, numeric columns as series").clicked() {
+                        if ui.add(egui::Button::new(icon::CHART_BAR).selected(rt.chart.is_some())).on_hover_text("Chart: first column as labels, numeric columns as series").clicked() {
                             rt.chart = if rt.chart.is_some() { None } else { Some(Default::default()) };
                         }
                         if let Some(kind) = rt.chart.as_mut() {
@@ -985,7 +1007,7 @@ impl Worksheet {
                             ui.spinner();
                         }
                         ui.label(RichText::new(rt.grid.row_count_label()).color(p.muted));
-                        ui.add(egui::TextEdit::singleline(&mut rt.grid.filter).hint_text(format!("{}  Filter rows", icon::FUNNEL)).desired_width(180.0));
+                        ui.add(crate::theme::line_edit(&mut rt.grid.filter).hint_text(format!("{}  Filter rows", icon::FUNNEL)).desired_width(180.0));
                     }
                 }
                 Pane::Script => {
@@ -1002,7 +1024,7 @@ impl Worksheet {
                     }
                     if let Some(c) = self.conn.clone() {
                         let mut on = st.store.settings.capture_output;
-                        if ui.checkbox(&mut on, "Capture DBMS_OUTPUT").changed() {
+                        if theme::check(ui, &mut on, "Capture DBMS_OUTPUT").changed() {
                             st.store.settings.capture_output = on;
                             st.store.save_settings();
                             if let Some(s) = st.main(&c) {
@@ -1082,14 +1104,14 @@ impl Worksheet {
                     // positional parameters ($1, ?) are named by number
                     let label = if bp.names[i].parse::<usize>().is_ok() { format!("#{}", bp.names[i]) } else { format!(":{}", bp.names[i]) };
                     ui.label(RichText::new(label).monospace());
-                    let r = ui.add_enabled_ui(!bp.nulls[i], |ui| ui.add_sized([240.0, 24.0], egui::TextEdit::singleline(&mut bp.values[i]))).inner;
+                    let r = ui.add_enabled_ui(!bp.nulls[i], |ui| ui.add_sized([240.0, 24.0], crate::theme::line_edit(&mut bp.values[i]))).inner;
                     if i == 0 {
                         theme::autofocus(ui, &r);
                     }
                     if theme::submitted(ui, &r) {
                         ok = true;
                     }
-                    ui.checkbox(&mut bp.nulls[i], "NULL");
+                    theme::check(ui, &mut bp.nulls[i], "NULL");
                     ui.end_row();
                 }
             });

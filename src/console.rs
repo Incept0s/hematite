@@ -125,7 +125,7 @@ impl ConsoleView {
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("SQL>").monospace().color(p.accent));
-                let r = ui.add_enabled(self.child.is_some(), egui::TextEdit::singleline(&mut self.input).code_editor().desired_width(f32::INFINITY).hint_text("SQLcl command, e.g. lb generate-schema, ddl emp, help"));
+                let r = ui.add_enabled(self.child.is_some(), crate::theme::line_edit(&mut self.input).code_editor().desired_width(f32::INFINITY).hint_text("SQLcl command, e.g. lb generate-schema, ddl emp, help"));
                 if theme::submitted(ui, &r) {
                     let line = std::mem::take(&mut self.input);
                     self.out.lock().unwrap().push_str(&format!("SQL> {line}\n"));

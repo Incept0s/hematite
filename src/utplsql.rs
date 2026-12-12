@@ -77,7 +77,7 @@ impl TestDlg {
                 ui.colored_label(p.err, e);
             }
             if let Some((s, ok)) = summary(&self.lines) {
-                ui.label(RichText::new(s).strong().color(if ok { p.ok } else { p.err }));
+                ui.label(RichText::new(s).font(crate::theme::semibold(13.0)).strong().color(if ok { p.ok } else { p.err }));
             }
             egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
                 for l in &self.lines {

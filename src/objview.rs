@@ -8,7 +8,7 @@ use crate::grid::{self, Edits, ExportDlg, Grid};
 use crate::sql::{self, Dialect};
 use crate::theme;
 use egui::{Key, Modifiers, RichText};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -444,10 +444,10 @@ impl ObjectView {
         let mut save = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("WHERE").monospace().color(p.muted));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.data.filter).hint_text("filter, e.g. id > 10").desired_width(190.0).font(egui::TextStyle::Monospace));
+            let r = ui.add(crate::theme::line_edit(&mut self.data.filter).hint_text("filter, e.g. id > 10").desired_width(190.0).font(egui::TextStyle::Monospace));
             apply |= theme::submitted(ui, &r);
             ui.label(RichText::new("ORDER BY").monospace().color(p.muted));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.data.order).hint_text("e.g. 1 DESC").desired_width(110.0).font(egui::TextStyle::Monospace));
+            let r = ui.add(crate::theme::line_edit(&mut self.data.order).hint_text("e.g. 1 DESC").desired_width(110.0).font(egui::TextStyle::Monospace));
             apply |= theme::submitted(ui, &r);
             if ui.button(format!("{}  Apply", icon::FUNNEL)).on_hover_text("Run the query again (Enter)").clicked() {
                 apply = true;
@@ -489,7 +489,7 @@ impl ObjectView {
                     }
                 }
                 ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut g.filter).hint_text(format!("{}  Find in rows", icon::MAGNIFYING_GLASS)).desired_width(130.0));
+                ui.add(crate::theme::line_edit(&mut g.filter).hint_text(format!("{}  Find in rows", icon::MAGNIFYING_GLASS)).desired_width(130.0));
                 ui.label(RichText::new(g.row_count_label()).color(p.muted));
                 if g.more && ui.add_enabled(self.data.fetch.is_none(), egui::Button::new("Fetch all")).clicked() {
                     self.data.fetch_all = true;
@@ -649,11 +649,11 @@ impl ObjectView {
             return;
         }
         self.ensure_loaded(st);
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CHROME_PAD, 10)).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 10)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::tree::kind_icon(self.obj.kind)).size(20.0).color(p.accent));
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&self.obj.name).size(17.0).strong());
+                    ui.label(RichText::new(&self.obj.name).font(theme::semibold(17.0)));
                     ui.label(
                         RichText::new(format!("{} in {} · {}", self.obj.kind.oracle().to_lowercase(), self.obj.schema, st.conn_name(&self.conn)))
                             .color(p.muted),

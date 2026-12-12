@@ -6,7 +6,7 @@ use crate::theme;
 use egui::cache::{ComputerMut, FrameCache};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{Color32, Id, Key, Modifiers, RichText};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -347,9 +347,10 @@ impl Editor {
         let mut close = false;
         let (mut next, mut prev, mut rep, mut rep_all) = (false, false, false, false);
         let Some(f) = self.find.as_mut() else { return };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(icon::MAGNIFYING_GLASS).weak());
-            let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(200.0));
+        // in line with the toolbar above it
+        let pad = egui::Margin { left: theme::CONTENT_PAD, right: theme::CONTENT_PAD, top: 0, bottom: 4 };
+        egui::Frame::new().inner_margin(pad).show(ui, |ui| ui.horizontal(|ui| {
+            let r = ui.add(crate::theme::line_edit(&mut f.query).hint_text(format!("{}  Find", icon::MAGNIFYING_GLASS)).desired_width(200.0));
             if std::mem::take(&mut f.focus) {
                 r.request_focus();
             }
@@ -361,7 +362,9 @@ impl Editor {
             if r.changed() {
                 next = true;
             }
-            ui.toggle_value(&mut f.case, "Aa").on_hover_text("Match case");
+            if ui.add(egui::Button::new("Aa").selected(f.case)).on_hover_text("Match case").clicked() {
+                f.case = !f.case;
+            }
             if ui.button(icon::ARROW_UP).on_hover_text("Previous (Shift+Enter)").clicked() {
                 prev = true;
             }
@@ -369,7 +372,7 @@ impl Editor {
                 next = true;
             }
             if f.with_replace {
-                ui.add(egui::TextEdit::singleline(&mut f.replace).hint_text("Replace with").desired_width(180.0));
+                ui.add(crate::theme::line_edit(&mut f.replace).hint_text("Replace with").desired_width(180.0));
                 rep = ui.button("Replace").clicked();
                 rep_all = ui.button("Replace all").clicked();
             } else if ui.button("Replace…").clicked() {
@@ -380,7 +383,7 @@ impl Editor {
             {
                 close = true;
             }
-        });
+        }));
         if next {
             self.find_next(true);
         } else if prev {

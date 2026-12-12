@@ -7,7 +7,7 @@ use crate::db::{ObjKind, ObjRef, Table, Task};
 use crate::sql::Dialect;
 use crate::theme;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::HashMap;
 
 const W: f32 = 220.0;
@@ -312,7 +312,7 @@ impl DiagramView {
         let mut fit = false;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}  {}", icon::GRAPH, self.schema)).strong());
+                ui.label(RichText::new(format!("{}  {}", icon::GRAPH, self.schema)).font(crate::theme::semibold(13.0)).strong());
                 ui.label(RichText::new(format!("{} tables, {} relations", self.ents.len(), self.edges.len())).color(p.muted));
                 if self.load.is_some() {
                     ui.spinner();
@@ -333,7 +333,7 @@ impl DiagramView {
                     if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
                         self.reload(st);
                     }
-                    ui.add(egui::TextEdit::singleline(&mut self.find).hint_text(format!("{}  Find table", icon::MAGNIFYING_GLASS)).desired_width(160.0));
+                    ui.add(crate::theme::line_edit(&mut self.find).hint_text(format!("{}  Find table", icon::MAGNIFYING_GLASS)).desired_width(160.0));
                 });
             });
         });

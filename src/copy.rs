@@ -296,20 +296,20 @@ impl CopyDlg {
             ui.add_enabled_ui(!busy, |ui| {
                 egui::Grid::new("copy_form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("To connection");
-                    egui::ComboBox::from_id_salt("copy_conn").selected_text(st.conn_name(&self.tgt_conn)).width(240.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("copy_conn").selected_text(st.conn_name(&self.tgt_conn)).width(ui.available_width()).show_ui(ui, |ui| {
                         for c in &st.store.conns {
                             ui.selectable_value(&mut self.tgt_conn, c.id.clone(), &c.name);
                         }
                     });
                     ui.end_row();
                     ui.label("Schema");
-                    ui.add(egui::TextEdit::singleline(&mut self.tgt_schema).hint_text("the connection's own").desired_width(240.0));
+                    ui.add(crate::theme::line_edit(&mut self.tgt_schema).hint_text("the connection's own").desired_width(f32::INFINITY));
                     ui.end_row();
                     ui.label("Table");
-                    ui.add(egui::TextEdit::singleline(&mut self.tgt_name).desired_width(240.0));
+                    ui.add(crate::theme::line_edit(&mut self.tgt_name).desired_width(f32::INFINITY));
                     ui.end_row();
                     ui.label("");
-                    ui.checkbox(&mut self.create, "Create the table (otherwise add to an existing one)");
+                    theme::check(ui, &mut self.create, "Create the table (otherwise add to an existing one)");
                     ui.end_row();
                 });
             });
