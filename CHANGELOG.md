@@ -15,4 +15,4 @@ First version.
 * PL/SQL debugger, utPLSQL runner, reports and DBA views, SQL notebooks, Git
   panel, SQLcl console, APEX export.
 * `hematite mcp`, a read-only MCP server for AI tools.
-* Linux (RPM for Fedora, tarball for the rest) and macOS (Apple Silicon) builds.
+* Windows (MSI), macOS (Apple Silicon) and Linux (RPM, .deb, AppImage, tarball) builds.
