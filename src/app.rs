@@ -61,6 +61,7 @@ pub enum Action {
     AlterTable { conn: String, schema: String, table: String },
     OpenReports(String),
     OpenDiagram { conn: String, schema: String },
+    OpenCompare { conn: String, schema: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -341,6 +342,7 @@ pub enum Tab {
     Object(Box<ObjectView>),
     Reports(Box<crate::reports::ReportsView>),
     Diagram(Box<crate::diagram::DiagramView>),
+    Compare(Box<crate::diff::CompareView>),
 }
 
 impl Tab {
@@ -350,6 +352,7 @@ impl Tab {
             Tab::Object(o) => o.id,
             Tab::Reports(r) => r.id,
             Tab::Diagram(g) => g.id,
+            Tab::Compare(c) => c.id,
         }
     }
 }
@@ -368,6 +371,7 @@ impl TabViewer for State {
             Tab::Object(o) => (crate::tree::kind_icon(o.obj.kind), o.obj.name.clone(), false, self.conn_name(&o.conn)),
             Tab::Reports(r) => (icon::CHART_BAR, "Reports".to_string(), false, self.conn_name(&r.conn)),
             Tab::Diagram(g) => (icon::GRAPH, g.schema.clone(), false, self.conn_name(&g.conn)),
+            Tab::Compare(c) => (icon::GIT_DIFF, "Compare".to_string(), false, format!("{} · {}", self.conn_name(&c.src_conn), c.src_schema)),
         };
         let style = self.ctx.global_style();
         let p = theme::pal(style.visuals.dark_mode);
@@ -393,6 +397,7 @@ impl TabViewer for State {
             Tab::Object(o) => o.ui(ui, self),
             Tab::Reports(r) => r.ui(ui, self),
             Tab::Diagram(g) => g.ui(ui, self),
+            Tab::Compare(c) => c.ui(ui, self),
         }
     }
 
@@ -625,6 +630,9 @@ impl App {
                         }
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::OpenCompare { conn, schema } => {
+                    self.push_tab(Tab::Compare(Box::new(crate::diff::CompareView::new(conn, schema))));
                 }
                 Action::OpenDiagram { conn, schema } => {
                     let existing = self.dock.iter_all_tabs().find_map(|(_, t)| match t {
@@ -951,6 +959,7 @@ impl App {
             Tab::Object(o) => (Some(o.conn.clone()), format!("{}.{}", o.obj.schema, o.obj.name)),
             Tab::Reports(r) => (Some(r.conn.clone()), "Reports".to_string()),
             Tab::Diagram(g) => (Some(g.conn.clone()), format!("ER diagram of {}", g.schema)),
+            Tab::Compare(c) => (Some(c.src_conn.clone()), "Schema compare".to_string()),
         }) else {
             return;
         };

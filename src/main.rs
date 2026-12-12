@@ -3,6 +3,7 @@ mod chart;
 mod db;
 mod ddl;
 mod diagram;
+mod diff;
 mod editor;
 mod export;
 mod grid;

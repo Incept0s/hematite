@@ -87,7 +87,7 @@ pub fn statements(form: &Form, d: Dialect, schema: &str, orig: Option<&[ColDef]>
 
 /// ALTER statements that turn `orig` into `cols`; rows beyond `orig` are new
 /// columns, rows with an empty name are dropped ones.
-fn alter(t: &str, cols: &[ColDef], orig: &[ColDef], d: Dialect) -> Vec<String> {
+pub fn alter(t: &str, cols: &[ColDef], orig: &[ColDef], d: Dialect) -> Vec<String> {
     let id = |s: &str| sql::ident(s.trim(), d);
     let mut out = Vec::new();
     for (o, c) in orig.iter().zip(cols) {
