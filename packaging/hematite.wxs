@@ -12,7 +12,7 @@
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="Hematite">
-          <Component Id="App">
+          <Component Id="App" Guid="{4BB012F6-60EA-4872-A005-800CB07E25FE}">
             <File Id="HematiteExe" Source="target\release\hematite.exe" />
             <RegistryValue Root="HKCU" Key="Software\Hematite" Name="App" Type="integer" Value="1" KeyPath="yes" />
             <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
@@ -22,7 +22,7 @@
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
-      <Component Id="StartMenu">
+      <Component Id="StartMenu" Guid="{C67531E0-8A1B-44C9-95D8-E74A02816DE7}">
         <Shortcut Id="StartMenuShortcut" Name="Hematite" Description="SQL workbench for Oracle, PostgreSQL and MySQL"
                   Target="[INSTALLFOLDER]hematite.exe" WorkingDirectory="INSTALLFOLDER" Icon="hematite.ico" />
         <RegistryValue Root="HKCU" Key="Software\Hematite" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
