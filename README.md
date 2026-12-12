@@ -313,7 +313,7 @@ hematite mcp       the same drivers over stdin/stdout for AI tools
 
 ## Project status
 
-**0.1.0, not released yet.** Built and tested against Oracle Database 23ai
+**0.1.0**, the first release. Built and tested against Oracle Database 23ai
 Free, PostgreSQL 18 and MySQL 8.4 on Fedora; the macOS build is made and tested
 by CI and has not run on a real Mac yet. Intel Macs are not built.
 

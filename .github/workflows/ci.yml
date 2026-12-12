@@ -63,6 +63,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          # a draft: the notes get written and checked before anyone sees it
+          draft: true
           files: |
             *.dmg
             *.tar.gz
