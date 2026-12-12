@@ -26,8 +26,8 @@ scripts/macos-bundle.sh   # macOS: Hematite.app in a .dmg
 On Windows, `cargo build --release` gives `target\release\hematite.exe`;
 `wix build packaging/hematite.wxs -d Version=0.2.0` turns it into an MSI
 (WiX 5: `dotnet tool install --global wix --version 5.0.2`). Linux packages:
-`cargo generate-rpm`, `cargo deb --no-build` and `scripts/appimage.sh` after a
-release build.
+`cargo generate-rpm`, `cargo deb --no-build`, `scripts/appimage.sh` and
+`makepkg` in `packaging/arch` (on Arch) after a release build.
 
 ## Test databases
 
