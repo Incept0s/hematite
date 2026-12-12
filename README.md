@@ -57,6 +57,7 @@ Every package is on the [latest release](../../releases/latest) page.
 |--------------|---------|---------|
 | Fedora 40 or newer | `hematite-…x86_64.rpm` | `sudo dnf install ./hematite-*.x86_64.rpm` |
 | Ubuntu 24.04+, Debian 13+ | `hematite_…_amd64.deb` | `sudo apt install ./hematite_*_amd64.deb` |
+| Arch Linux, Manjaro, EndeavourOS | `hematite-…-x86_64.pkg.tar.zst` | `sudo pacman -U ./hematite-*-x86_64.pkg.tar.zst` |
 | Any (glibc 2.39+) | `Hematite-…-x86_64.AppImage` | `chmod +x Hematite-*.AppImage`, then run it |
 
 **Other distributions:** download `hematite-…-linux-x86_64.tar.gz`, then:
@@ -96,12 +97,12 @@ cargo build --release        # Windows: target\release\hematite.exe
   `/usr/lib/oracle/*/client64` or (macOS) `~/Downloads/instantclient_*` is used
   as it is. On Windows, Instant Client needs the
   [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-  (Hematite itself does not). On Linux, Instant Client needs `libaio` (Fedora: `libaio`;
+  (Hematite itself does not). On Linux, Instant Client needs `libaio` (Fedora and Arch: `libaio`;
   Debian and Ubuntu: `libaio1t64`, and on Ubuntu 24.04+ also
   `sudo ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1`).
 - **PostgreSQL and MySQL** need nothing extra.
 - **Saved passwords** go to the Keychain on macOS, the Credential Manager on
-  Windows, and the desktop keyring through `secret-tool` on Linux (package `libsecret` on Fedora,
+  Windows, and the desktop keyring through `secret-tool` on Linux (package `libsecret` on Fedora and Arch,
   `libsecret-tools` on Debian and Ubuntu). Without it, Hematite asks for the
   password on each connect.
 </details>
@@ -112,7 +113,7 @@ cargo build --release        # Windows: target\release\hematite.exe
 Windows: **Settings → Apps → Installed apps → Hematite → Uninstall**, then
 delete `%APPDATA%\Hematite` and `%LOCALAPPDATA%\Hematite`.
 
-Packages: `sudo dnf remove hematite` or `sudo apt remove hematite`. Tarball install:
+Packages: `sudo dnf remove hematite`, `sudo apt remove hematite` or `sudo pacman -R hematite`. Tarball install:
 
 ```bash
 rm ~/.local/bin/hematite ~/.local/share/applications/hematite.desktop
@@ -209,8 +210,9 @@ Hematite looks for a new release when it starts and every 12 hours after. When
 there is one, a notification appears and the top bar shows **Update to …**.
 Click it, or open **Settings → Updates**, and choose **Update now**: Hematite
 downloads the release file for the way it was installed (MSI, app, AppImage,
-tarball, RPM or .deb), checks it against the release's `SHA256SUMS`, installs
-it and restarts. RPM and .deb updates ask for your password. **Help → Check for
+tarball, RPM, .deb or Arch package), checks it against the release's
+`SHA256SUMS`, installs it and restarts. Package updates (RPM, .deb, Arch) ask
+for your password. **Help → Check for
 updates** checks right away. A copy built from source only reports new versions;
 update it with `git pull` and a new build.
 

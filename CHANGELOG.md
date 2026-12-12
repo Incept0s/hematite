@@ -3,8 +3,11 @@
 ## 0.2.0 (2026-12-12)
 
 * Windows 10 and 11 (x64), with a per-user MSI installer.
-* Linux: .deb for Ubuntu 24.04+ and Debian 13+, and an AppImage.
+* Linux: .deb for Ubuntu 24.04+ and Debian 13+, a package for Arch Linux,
+  and an AppImage.
 * Copy and paste now work with other programs (system clipboard).
+* The minimize, maximize and close buttons were missing on Linux desktops
+  without GNOME's settings schemas (KDE, Xfce and others).
 * Updates: Hematite checks GitHub for a new release at start and every 12
   hours, shows a notice, and installs the update in place from
   Settings → Updates after checking it against the release's SHA256SUMS.

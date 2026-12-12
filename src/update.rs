@@ -27,6 +27,7 @@ pub enum Kind {
     Tarball,
     Rpm,
     Deb,
+    Pacman,
     Source,
 }
 
@@ -48,6 +49,8 @@ impl Kind {
                 Kind::Rpm
             } else if owns("dpkg", "-S") {
                 Kind::Deb
+            } else if owns("pacman", "-Qo") {
+                Kind::Pacman
             } else {
                 Kind::Source
             };
@@ -64,6 +67,7 @@ impl Kind {
             Kind::Tarball => "-linux-x86_64.tar.gz",
             Kind::Rpm => ".x86_64.rpm",
             Kind::Deb => "_amd64.deb",
+            Kind::Pacman => "-x86_64.pkg.tar.zst",
             Kind::Source => return None,
         })
     }
@@ -75,7 +79,7 @@ impl Kind {
             Kind::MacApp => "Replaces Hematite.app with the new version and restarts.",
             Kind::AppImage => "Replaces this AppImage file with the new one and restarts.",
             Kind::Tarball => "Replaces ~/.local/bin/hematite and restarts.",
-            Kind::Rpm | Kind::Deb => "Installs the new package (asks for your password) and restarts.",
+            Kind::Rpm | Kind::Deb | Kind::Pacman => "Installs the new package (asks for your password) and restarts.",
             Kind::Source => "This copy was built from source: update it with git pull and a new build.",
         }
     }
@@ -217,6 +221,7 @@ fn install_in(rel: &Release, kind: Kind, exe: &Path, dir: &Path) -> R<()> {
             run(store::command("pkexec").args(tool).arg(&file), "Installing the package")
         }
         Kind::Deb => run(store::command("pkexec").args(["apt-get", "install", "-y"]).arg(&file), "Installing the package"),
+        Kind::Pacman => run(store::command("pkexec").args(["pacman", "-U", "--noconfirm"]).arg(&file), "Installing the package"),
         Kind::Source => Err(DbError::new(kind.how())),
     }
 }
@@ -383,8 +388,9 @@ mod tests {
             "hematite-0.2.0-linux-x86_64.tar.gz",
             "hematite-0.2.0-1.x86_64.rpm",
             "hematite_0.2.0-1_amd64.deb",
+            "hematite-0.2.0-1-x86_64.pkg.tar.zst",
         ];
-        for kind in [Kind::Msi, Kind::MacApp, Kind::AppImage, Kind::Tarball, Kind::Rpm, Kind::Deb] {
+        for kind in [Kind::Msi, Kind::MacApp, Kind::AppImage, Kind::Tarball, Kind::Rpm, Kind::Deb, Kind::Pacman] {
             let hits: Vec<_> = files.iter().filter(|f| f.ends_with(kind.suffix().unwrap())).collect();
             assert_eq!(hits.len(), 1, "{kind:?}: {hits:?}");
         }

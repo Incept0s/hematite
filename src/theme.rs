@@ -77,7 +77,8 @@ fn gsetting(key: &str) -> Option<String> {
 }
 
 pub fn gsetting_of(schema: &str, key: &str) -> Option<String> {
-    let out = Command::new("gsettings").args(["get", schema, key]).output().ok()?;
+    // without GNOME's schemas gsettings fails with empty output (KDE, Xfce, containers)
+    let out = Command::new("gsettings").args(["get", schema, key]).output().ok().filter(|o| o.status.success())?;
     let s = String::from_utf8(out.stdout).ok()?;
     Some(s.trim().trim_matches('\'').to_string())
 }
