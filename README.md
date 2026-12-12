@@ -9,7 +9,7 @@ for Oracle, PostgreSQL and MySQL. Written in Rust, no Java needed.
 
 [![CI](https://github.com/Incept0s/hematite/actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-b7410e.svg)](LICENSE)
-![Linux · macOS](https://img.shields.io/badge/Linux%20·%20macOS-Apple%20Silicon-4d4d4d.svg)
+![Windows · macOS · Linux](https://img.shields.io/badge/Windows%20·%20macOS%20·%20Linux-x64%20·%20Apple%20Silicon-4d4d4d.svg)
 
 [Install](#install) ·
 [Tour](#a-quick-tour) ·
@@ -31,6 +31,13 @@ for Oracle, PostgreSQL and MySQL. Written in Rust, no Java needed.
 
 ## Install
 
+### Windows 10 and 11 (x64)
+
+Download `Hematite-…-windows-x64.msi` from the [latest release](../../releases/latest)
+and open it. It installs for your user only (no admin rights) and adds Hematite
+to the Start menu. The installer is not signed, so Windows SmartScreen may say
+"Windows protected your PC": click **More info → Run anyway**.
+
 ### macOS (Apple Silicon)
 
 Download `Hematite-…-macos-arm64.dmg` from the [latest release](../../releases/latest),
@@ -44,12 +51,13 @@ xattr -dr com.apple.quarantine /Applications/Hematite.app
 
 ### Linux (x86_64, X11 or Wayland)
 
-**Fedora 40 or newer:** download `hematite-…x86_64.rpm` from the
-[latest release](../../releases/latest), then:
+Every package is on the [latest release](../../releases/latest) page.
 
-```bash
-sudo dnf install ./hematite-*.x86_64.rpm
-```
+| Distribution | Package | Install |
+|--------------|---------|---------|
+| Fedora 40 or newer | `hematite-…x86_64.rpm` | `sudo dnf install ./hematite-*.x86_64.rpm` |
+| Ubuntu 24.04+, Debian 13+ | `hematite_…_amd64.deb` | `sudo apt install ./hematite_*_amd64.deb` |
+| Any (glibc 2.39+) | `Hematite-…-x86_64.AppImage` | `chmod +x Hematite-*.AppImage`, then run it |
 
 **Other distributions:** download `hematite-…-linux-x86_64.tar.gz`, then:
 
@@ -72,6 +80,7 @@ git clone https://github.com/Incept0s/hematite.git
 cd hematite
 ./install.sh                 # Linux: builds, then installs as above
 scripts/macos-bundle.sh      # macOS: writes target/macos/Hematite-…-macos-arm64.dmg
+cargo build --release        # Windows: target\release\hematite.exe
 ```
 
 `cargo run --release` starts it straight from the source tree.
@@ -85,12 +94,14 @@ scripts/macos-bundle.sh      # macOS: writes target/macos/Hematite-…-macos-arm
   oracle.com into Hematite's data folder; nothing else to set up. An existing
   client in `$ORACLE_HOME`, `~/.local/opt/instantclient*`, `/opt/oracle`,
   `/usr/lib/oracle/*/client64` or (macOS) `~/Downloads/instantclient_*` is used
-  as it is. On Linux, Instant Client needs `libaio` (Fedora: `libaio`;
+  as it is. On Windows, Instant Client needs the
+  [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
+  (Hematite itself does not). On Linux, Instant Client needs `libaio` (Fedora: `libaio`;
   Debian and Ubuntu: `libaio1t64`, and on Ubuntu 24.04+ also
   `sudo ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1`).
 - **PostgreSQL and MySQL** need nothing extra.
-- **Saved passwords** go to the Keychain on macOS and to the desktop keyring
-  through `secret-tool` on Linux (package `libsecret` on Fedora,
+- **Saved passwords** go to the Keychain on macOS, the Credential Manager on
+  Windows, and the desktop keyring through `secret-tool` on Linux (package `libsecret` on Fedora,
   `libsecret-tools` on Debian and Ubuntu). Without it, Hematite asks for the
   password on each connect.
 </details>
@@ -98,7 +109,10 @@ scripts/macos-bundle.sh      # macOS: writes target/macos/Hematite-…-macos-arm
 <details>
 <summary><b>Uninstall</b></summary>
 
-RPM: `sudo dnf remove hematite`. Tarball install:
+Windows: **Settings → Apps → Installed apps → Hematite → Uninstall**, then
+delete `%APPDATA%\Hematite` and `%LOCALAPPDATA%\Hematite`.
+
+Packages: `sudo dnf remove hematite` or `sudo apt remove hematite`. Tarball install:
 
 ```bash
 rm ~/.local/bin/hematite ~/.local/share/applications/hematite.desktop
@@ -189,6 +203,17 @@ session for browsing, so a long query never blocks the schema tree.
 - **SQLcl console** for Oracle (Liquibase `lb`, `ddl` and the rest), when
   SQLcl is installed.
 
+### Updates
+
+Hematite looks for a new release when it starts and every 12 hours after. When
+there is one, a notification appears and the top bar shows **Update to …**.
+Click it, or open **Settings → Updates**, and choose **Update now**: Hematite
+downloads the release file for the way it was installed (MSI, app, AppImage,
+tarball, RPM or .deb), checks it against the release's `SHA256SUMS`, installs
+it and restarts. RPM and .deb updates ask for your password. **Help → Check for
+updates** checks right away. A copy built from source only reports new versions;
+update it with `git pull` and a new build.
+
 ## Keyboard shortcuts
 
 On macOS, <kbd>Cmd</kbd> takes the place of <kbd>Ctrl</kbd>.
@@ -231,11 +256,15 @@ effects cannot change data.
 
 ## Privacy and security
 
-- **Passwords are never written to disk.** They live in the Keychain or the
-  desktop keyring; the connection file holds everything else.
-- **Nothing leaves your computer on its own.** Hematite talks only to the
-  databases you connect to, and to oracle.com when you agree to download
-  Instant Client.
+- **Passwords are never written to disk.** They live in the Keychain, the
+  Windows Credential Manager or the desktop keyring; the connection file holds everything else.
+- **No telemetry.** Hematite talks to the databases you connect to, to
+  oracle.com when you agree to download Instant Client, and to
+  `api.github.com` every 12 hours to look for a new release. That request
+  carries nothing about you or your databases (GitHub sees your IP address,
+  as with any web request). Turn it off under
+  **Settings → Updates**; updates are downloaded only when you click
+  **Update now**.
 - **Destructive actions ask first**: dropping objects, ending sessions, closing
   with uncommitted changes. Schema compare scripts leave drops commented out.
 
@@ -263,6 +292,14 @@ paused, the call aborts on its own after 15 minutes.
 
 Oracle's autotrace reads `V$MYSTAT`, `V$SESSION` and the plan statistics. Ask
 for `SELECT_CATALOG_ROLE`, or use Explain plan, which needs no extra grant.
+</details>
+
+<details>
+<summary><b>Windows: "Windows protected your PC"</b></summary>
+
+The installer is not signed. Click **More info → Run anyway**. If Oracle
+connections fail with a missing DLL, install the Visual C++ Redistributable
+(see Install).
 </details>
 
 <details>
@@ -313,21 +350,25 @@ hematite mcp       the same drivers over stdin/stdout for AI tools
 | `~/.local/share/hematite/history.jsonl` | SQL history |
 | `~/.local/share/hematite/worksheets.json` | Open worksheets |
 | `~/.local/share/hematite/instantclient_*` | Downloaded Oracle Instant Client |
+| `~/.local/share/hematite/update` | The last downloaded update |
 
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are honoured. On macOS everything is in
-`~/Library/Application Support/Hematite`.
+`~/Library/Application Support/Hematite`. On Windows the settings are in
+`%APPDATA%\Hematite` and the history, open worksheets and the downloaded
+Instant Client in `%LOCALAPPDATA%\Hematite`.
 </details>
 
 ## Project status
 
-**0.1.0**, the first release. Built and tested against Oracle Database 23ai
-Free, PostgreSQL 18 and MySQL 8.4 on Fedora; the macOS build is made and tested
-by CI and has not run on a real Mac yet. Intel Macs are not built.
+**0.2.0**. Built and tested against Oracle Database 23ai
+Free, PostgreSQL 18 and MySQL 8.4 on Fedora. The Windows and macOS builds are
+made and tested by CI and have not run on a real Windows PC or Mac yet. Intel
+Macs and ARM Windows are not built.
 
 Known limits: Kerberos works for Oracle only; closing a MySQL result with many
 unread rows reads the rest first; the SQLcl console and APEX export have not
-been tried against a real SQLcl or APEX. The [roadmap](docs/ROADMAP.md) lists
-what is done and what is left.
+been tried against a real SQLcl or APEX; updating in place has been tried
+with the tarball only.
 
 ## Contributing
 

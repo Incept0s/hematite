@@ -1,6 +1,6 @@
 [package]
 name = "hematite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "SQL workbench for Oracle, PostgreSQL and MySQL"
 repository = "https://github.com/Incept0s/hematite"
@@ -8,7 +8,7 @@ license = "MIT"
 rust-version = "1.95"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit", "persistence"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11", "accesskit", "persistence"] }
 egui = "0.38"
 egui_extras = { version = "0.38", default-features = false }
 egui_dock = { version = "0.23", features = ["serde"] }
@@ -21,6 +21,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlformat = "0.5"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
@@ -31,6 +32,14 @@ egui_plot = "0.39"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
+
+# the exe icon; only a native Windows build compiles it in
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # `cargo generate-rpm` after a release build: Fedora package with the launcher and icons
 [package.metadata.generate-rpm]
@@ -58,6 +67,29 @@ assets = [
 [package.metadata.generate-rpm.recommends]
 libsecret = "*"
 libaio = "*"
+
+# `cargo deb --no-build` after a release build: Debian and Ubuntu package
+[package.metadata.deb]
+maintainer = "Incept0s <242026879+Incept0s@users.noreply.github.com>"
+section = "database"
+# built on Ubuntu 24.04: needs its glibc or newer
+depends = "libc6 (>= 2.39), libgcc-s1"
+recommends = "libsecret-tools, libaio1t64 | libaio1"
+extended-description = "Worksheets, result grids, explain plans, a PL/SQL debugger, ER diagrams and schema compare for Oracle, PostgreSQL and MySQL."
+assets = [
+    ["target/release/hematite", "usr/bin/", "755"],
+    ["assets/hematite.desktop", "usr/share/applications/", "644"],
+    ["assets/hematite.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/hematite-16.png", "usr/share/icons/hicolor/16x16/apps/hematite.png", "644"],
+    ["assets/hematite-24.png", "usr/share/icons/hicolor/24x24/apps/hematite.png", "644"],
+    ["assets/hematite-32.png", "usr/share/icons/hicolor/32x32/apps/hematite.png", "644"],
+    ["assets/hematite-48.png", "usr/share/icons/hicolor/48x48/apps/hematite.png", "644"],
+    ["assets/hematite-64.png", "usr/share/icons/hicolor/64x64/apps/hematite.png", "644"],
+    ["assets/hematite-128.png", "usr/share/icons/hicolor/128x128/apps/hematite.png", "644"],
+    ["assets/hematite-256.png", "usr/share/icons/hicolor/256x256/apps/hematite.png", "644"],
+    ["assets/hematite-512.png", "usr/share/icons/hicolor/512x512/apps/hematite.png", "644"],
+    ["README.md", "usr/share/doc/hematite/README.md", "644"],
+]
 
 [profile.release]
 lto = "thin"
