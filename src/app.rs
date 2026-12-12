@@ -54,6 +54,11 @@ pub enum Action {
     InsertText(String),
     RunSql { conn: String, sql: String, refresh: Option<(String, crate::db::ObjKind)> },
     OpenFile,
+    /// Import a file into `table`, or into a new table when `None`.
+    Import { conn: String, schema: String, table: Option<String> },
+    /// Create dialog for a table, view, index or sequence (index: on `table`).
+    NewObject { conn: String, schema: String, kind: crate::db::ObjKind, table: Option<String> },
+    AlterTable { conn: String, schema: String, table: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +116,8 @@ pub struct State {
     ic_setup: Option<Option<Task<PathBuf>>>,
     file_task: Option<Task<Option<PathBuf>>>,
     tree_filter: String,
+    import: Option<crate::import::ImportDlg>,
+    ddl: Option<crate::ddl::DdlDlg>,
 }
 
 pub fn next_id() -> u64 {
@@ -124,7 +131,8 @@ impl State {
     }
 
     pub fn conn_name(&self, id: &str) -> String {
-        self.store.conn(id).map(|c| c.name.clone()).unwrap_or_else(|| "(deleted connection)".into())
+        let name = self.store.conn(id).map(|c| c.name.clone()).unwrap_or_else(|| "(deleted connection)".into());
+        if id.contains('#') { format!("{name} · own session") } else { name }
     }
 
     pub fn dialect(&self, id: &str) -> Dialect {
@@ -158,13 +166,18 @@ impl State {
     /// Start connecting; asks for the password when none is known.
     pub fn connect(&mut self, id: &str) {
         let Some(cfg) = self.store.conn(id).cloned() else { return };
+        // an unshared worksheet borrows the password its connection already has
+        let known = self.conns.get(store::base_id(id)).map(|l| l.password.clone()).unwrap_or_default();
         let live = self.live(id);
+        if live.password.is_empty() && !known.is_empty() {
+            live.password = known;
+        }
         if live.main.is_some() || live.connecting.is_some() {
             return;
         }
         if live.password.is_empty()
             && cfg.save_password
-            && let Some(pw) = store::password_get(id)
+            && let Some(pw) = store::password_get(store::base_id(id))
         {
             live.password = pw;
         }
@@ -384,6 +397,17 @@ impl TabViewer for State {
             });
             return OnCloseResponse::Ignore;
         }
+        if let Tab::Sheet(w) = tab
+            && let Some(c) = w.conn.as_deref().filter(|c| c.contains('#'))
+            && self.conns.get(c).is_some_and(|l| l.tx_pending)
+        {
+            self.confirm = Some(Confirm {
+                title: "Close worksheet?".into(),
+                text: format!("\"{}\" has its own session with uncommitted changes. Closing it rolls them back.", w.title),
+                buttons: vec![("Roll back and close".into(), Action::CloseTab(w.id), true)],
+            });
+            return OnCloseResponse::Ignore;
+        }
         OnCloseResponse::Close
     }
 
@@ -443,6 +467,8 @@ impl App {
             about_open: false,
             ic_setup: None,
             file_task: None,
+            import: None,
+            ddl: None,
             tree_filter: String::new(),
         };
         let win_buttons = theme::window_buttons();
@@ -570,6 +596,33 @@ impl App {
                     let Some(sess) = self.s.main(&conn) else { continue };
                     let task = sess.run(&ctx, move |db| db.exec(&sql, &[], 1).map(|_| ()));
                     self.s.live(&conn).tree.pending.push((task, refresh));
+                }
+                Action::NewObject { conn, schema, kind, table } => {
+                    use crate::ddl::{ColDef, Form};
+                    let d = self.s.dialect(&conn);
+                    let form = match kind {
+                        crate::db::ObjKind::View => Form::View { name: String::new(), query: String::new(), replace: false },
+                        crate::db::ObjKind::Index => Form::Index { table: table.unwrap_or_default(), name: String::new(), cols: String::new(), unique: false },
+                        crate::db::ObjKind::Sequence => Form::Sequence { name: String::new(), start: "1".into(), increment: "1".into() },
+                        _ => {
+                            let id_ty = match d {
+                                Dialect::Oracle => "NUMBER",
+                                Dialect::Postgres => "bigint",
+                                Dialect::MySql => "BIGINT",
+                            };
+                            let id = ColDef { name: if d == Dialect::Oracle { "ID".into() } else { "id".into() }, ty: id_ty.into(), nullable: false, default: String::new(), pk: true };
+                            Form::Table { name: String::new(), cols: vec![id], comment: String::new() }
+                        }
+                    };
+                    self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::AlterTable { conn, schema, table } => {
+                    let d = self.s.dialect(&conn);
+                    self.s.ddl = Some(crate::ddl::DdlDlg::alter_table(conn, d, schema, table, &mut self.s));
+                }
+                Action::Import { conn, schema, table } => {
+                    let d = self.s.store.conn(&conn).map(|c| c.dialect()).unwrap_or(Dialect::Oracle);
+                    self.s.import = Some(crate::import::ImportDlg::new(conn, d, schema, table));
                 }
                 Action::OpenFile => {
                     self.s.file_task = Some(Task::spawn(&self.s.ctx, || {
@@ -904,6 +957,16 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.conn_dialog_ui(ctx);
+        if let Some(mut dlg) = self.s.import.take()
+            && dlg.ui(ctx, &mut self.s)
+        {
+            self.s.import = Some(dlg);
+        }
+        if let Some(mut dlg) = self.s.ddl.take()
+            && dlg.ui(ctx, &mut self.s)
+        {
+            self.s.ddl = Some(dlg);
+        }
         self.password_ui(ctx);
         self.confirm_ui(ctx);
         self.history_ui(ctx);
@@ -1205,7 +1268,7 @@ impl App {
             let pp = self.s.password_prompt.take().unwrap();
             if pp.save {
                 let label = self.s.conn_name(&pp.id);
-                if let Err(e) = store::password_set(&pp.id, &label, &pp.password) {
+                if let Err(e) = store::password_set(store::base_id(&pp.id), &label, &pp.password) {
                     self.s.toast(e, ToastKind::Error);
                 }
             }
@@ -1550,6 +1613,16 @@ impl eframe::App for App {
             self.s.active = self.dock.iter_all_tabs().next().map(|(_, t)| t.id());
         }
         self.shortcuts(&ctx);
+        // an unshared session lives while a worksheet uses it; dropping it rolls back
+        let used: std::collections::HashSet<String> = self
+            .dock
+            .iter_all_tabs()
+            .filter_map(|(_, t)| match t {
+                Tab::Sheet(w) => w.conn.clone().filter(|c| c.contains('#')),
+                _ => None,
+            })
+            .collect();
+        self.s.conns.retain(|id, _| !id.contains('#') || used.contains(id));
 
         let chrome = |ui: &egui::Ui, m: egui::Margin| egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(m);
         let pad = theme::CHROME_PAD;

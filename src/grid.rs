@@ -1,7 +1,7 @@
 //! Result grid: virtual scrolling, sorting, filtering, cell selection,
 //! copy, a value viewer and optional in-place editing.
 
-use crate::db::{Cell, Table};
+use crate::db::{Cell, Col, Table};
 use crate::export::{self, Format};
 use crate::sql::Dialect;
 use crate::theme;
@@ -161,16 +161,30 @@ impl Grid {
     }
 
     /// All rows (visible columns, filtered and sorted) for export.
-    pub fn export_text(&self, fmt: Format, table: &str, d: Dialect) -> String {
+    /// Visible columns and rows in display order, without deleted rows.
+    fn export_rows(&self) -> (Vec<Col>, Vec<Vec<Cell>>) {
         let cols: Vec<usize> = self.visible_cols().collect();
-        let col_defs: Vec<_> = cols.iter().map(|&c| self.table.cols[c].clone()).collect();
-        let data: Vec<Vec<Cell>> = self
+        let col_defs = cols.iter().map(|&c| self.table.cols[c].clone()).collect();
+        let data = self
             .order
             .iter()
             .filter(|r| !self.edits.as_ref().is_some_and(|e| e.deleted.contains(r)))
             .map(|&r| cols.iter().map(|&c| self.value(r, c).clone()).collect())
             .collect();
-        export::render(fmt, &col_defs, data.iter().map(|r| r.as_slice()), table, d, true)
+        (col_defs, data)
+    }
+
+    pub fn export_text(&self, fmt: Format, table: &str, d: Dialect) -> String {
+        let (cols, data) = self.export_rows();
+        export::render(fmt, &cols, data.iter().map(|r| r.as_slice()), table, d, true)
+    }
+
+    pub fn export_bytes(&self, fmt: Format, table: &str, d: Dialect) -> Result<Vec<u8>, String> {
+        if fmt == Format::Xlsx {
+            let (cols, data) = self.export_rows();
+            return export::xlsx(&cols, &data);
+        }
+        Ok(self.export_text(fmt, table, d).into_bytes())
     }
 
     fn set_cell(&mut self, row: usize, col: usize, v: Cell) {
@@ -704,11 +718,12 @@ impl ExportDlg {
                     if self.task.is_some() {
                         ui.spinner();
                     } else if theme::primary(ui, "Save to file…").clicked() {
-                        let text = grid.export_text(self.format, table, d);
+                        let bytes = grid.export_bytes(self.format, table, d);
                         let name = format!("export.{}", self.format.ext());
                         self.task = Some(crate::db::Task::spawn(ui.ctx(), move || {
+                            let bytes = bytes.map_err(crate::db::DbError::new)?;
                             let Some(p) = rfd::FileDialog::new().set_file_name(name).save_file() else { return Ok(None) };
-                            std::fs::write(&p, text).map_err(|e| crate::db::DbError::new(format!("{}: {e}", p.display())))?;
+                            std::fs::write(&p, bytes).map_err(|e| crate::db::DbError::new(format!("{}: {e}", p.display())))?;
                             Ok(Some(p))
                         }));
                     }

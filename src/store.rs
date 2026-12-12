@@ -215,6 +215,7 @@ impl Store {
     }
 
     pub fn conn(&self, id: &str) -> Option<&ConnConfig> {
+        let id = base_id(id);
         self.conns.iter().find(|c| c.id == id)
     }
 }
@@ -227,6 +228,12 @@ pub fn save_sheets(sheets: &[SavedSheet]) {
     if let Ok(json) = serde_json::to_vec(sheets) {
         let _ = write_atomic(&data_dir().join("worksheets.json"), &json);
     }
+}
+
+/// An unshared worksheet connects as `<id>#<sheet>`: its own sessions, the
+/// settings and password of connection `<id>`.
+pub fn base_id(id: &str) -> &str {
+    id.split_once('#').map_or(id, |(b, _)| b)
 }
 
 // ---- keyring --------------------------------------------------------------

@@ -31,7 +31,7 @@ impl<T> Load<T> {
 #[derive(Default)]
 pub struct ConnTree {
     schemas: Option<Load<Vec<String>>>,
-    objects: HashMap<(String, ObjKind), Load<Vec<(String, bool)>>>,
+    pub objects: HashMap<(String, ObjKind), Load<Vec<(String, bool)>>>,
     columns: HashMap<(String, String), Load<Table>>,
     /// Statements run from the tree (drop, compile) and what to reload after.
     pub pending: Vec<(Task<()>, Option<(String, ObjKind)>)>,
@@ -337,6 +337,15 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
                 st.live(conn).tree.objects.remove(&key);
                 ui.close();
             }
+            let creatable = matches!(kind, ObjKind::Table | ObjKind::View | ObjKind::Index) || (kind == ObjKind::Sequence && d != Dialect::MySql);
+            if creatable && ui.button(format!("{}  New {}…", icon::PLUS, kind.oracle().to_lowercase())).clicked() {
+                st.actions.push(Action::NewObject { conn: conn.to_string(), schema: schema.to_string(), kind, table: None });
+                ui.close();
+            }
+            if kind == ObjKind::Table && ui.button(format!("{}  Import into new table…", icon::UPLOAD_SIMPLE)).clicked() {
+                st.actions.push(Action::Import { conn: conn.to_string(), schema: schema.to_string(), table: None });
+                ui.close();
+            }
         });
         if !open {
             continue;
@@ -387,6 +396,15 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
         }
         if kind.has_data() && ui.button(format!("{}  Query in worksheet", icon::FILE_SQL)).clicked() {
             st.actions.push(Action::NewSheet { conn: Some(conn.to_string()), text: format!("SELECT * FROM {q};\n"), path: None });
+        }
+        if kind == ObjKind::Table && ui.button(format!("{}  Edit table…", icon::PENCIL_SIMPLE)).clicked() {
+            st.actions.push(Action::AlterTable { conn: conn.to_string(), schema: schema.to_string(), table: name.to_string() });
+        }
+        if kind == ObjKind::Table && ui.button(format!("{}  New index…", icon::LIST_NUMBERS)).clicked() {
+            st.actions.push(Action::NewObject { conn: conn.to_string(), schema: schema.to_string(), kind: ObjKind::Index, table: Some(name.to_string()) });
+        }
+        if kind == ObjKind::Table && ui.button(format!("{}  Import data…", icon::UPLOAD_SIMPLE)).clicked() {
+            st.actions.push(Action::Import { conn: conn.to_string(), schema: schema.to_string(), table: Some(name.to_string()) });
         }
         if ui.button(format!("{}  Copy name", icon::COPY)).clicked() {
             ui.ctx().copy_text(name.to_string());

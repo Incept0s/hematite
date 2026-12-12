@@ -170,6 +170,11 @@ pub trait Db: Send {
     fn dialect(&self) -> Dialect;
     /// Run one statement; a query keeps its cursor open for [`Db::fetch`].
     fn exec(&mut self, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome>;
+    /// `exec` whose failure leaves an open transaction usable (PostgreSQL
+    /// aborts the whole transaction on any error otherwise).
+    fn try_exec(&mut self, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome> {
+        self.exec(sql, binds, fetch)
+    }
     /// More rows from the cursor opened by the `exec` that returned `tag`.
     fn fetch(&mut self, tag: u64, n: usize) -> R<(Vec<Vec<Cell>>, bool)>;
     /// Run a catalog query and fetch every row as text.

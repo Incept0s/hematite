@@ -245,11 +245,34 @@ impl Db for Pg {
         Dialect::Postgres
     }
 
-    fn exec(&mut self, sql: &str, _binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome> {
+    fn exec(&mut self, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome> {
+        // values go in as literals: the cursor and simple-query paths take no parameters
+        let inlined;
+        let sql = if binds.is_empty() {
+            sql
+        } else {
+            inlined = sql::inline_binds(sql, Dialect::Postgres, binds);
+            &inlined
+        };
         self.exec_inner(sql, fetch.max(1)).map_err(|mut e| {
             e.offset = e.offset.map(|c| sql.char_indices().nth(c).map_or(sql.len(), |(b, _)| b));
             e
         })
+    }
+
+    fn try_exec(&mut self, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome> {
+        if self.autocommit && !self.in_tx {
+            return self.exec(sql, binds, fetch);
+        }
+        self.close_cursor();
+        if !self.in_tx {
+            self.client.batch_execute("BEGIN")?;
+            self.in_tx = true;
+        }
+        self.client.batch_execute("SAVEPOINT hematite_try")?;
+        let r = self.exec(sql, binds, fetch);
+        let _ = self.client.batch_execute(if r.is_ok() { "RELEASE SAVEPOINT hematite_try" } else { "ROLLBACK TO SAVEPOINT hematite_try" });
+        r
     }
 
     fn fetch(&mut self, tag: u64, n: usize) -> R<(Vec<Vec<Cell>>, bool)> {

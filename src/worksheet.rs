@@ -2,7 +2,7 @@
 //! and explain plan below.
 
 use crate::app::{Action, State, ToastKind, next_id};
-use crate::db::{Cell, Db, ObjKind, ObjRef, Outcome, R, Table, Task};
+use crate::db::{Cell, Db, InfoTab, ObjKind, ObjRef, Outcome, R, Table, Task};
 use crate::editor::{CompItem, CompKind, CompRequest, Completion, Editor};
 use crate::grid::{self, ExportDlg, Grid};
 use crate::sql::{self, Dialect, Tok};
@@ -35,6 +35,8 @@ pub struct Step {
     output: Vec<String>,
     ms: u64,
     serveroutput: Option<bool>,
+    /// Rows carry a hidden row id: the table to update and its key columns (MySQL).
+    edit: Option<(String, Vec<String>)>,
 }
 
 struct Run {
@@ -50,8 +52,13 @@ struct Run {
 struct ResultTab {
     grid: Grid,
     sql: String,
+    /// The whole statement and its offset, to run again after saving edits.
+    full: String,
+    start: usize,
     fetch: Option<Task<(Vec<Vec<Cell>>, bool)>>,
     fetch_all: bool,
+    edit: Option<(String, Vec<String>)>,
+    save: Option<Task<Vec<String>>>,
 }
 
 struct BindPrompt {
@@ -100,18 +107,63 @@ pub fn reserve_titles<'a>(titles: impl Iterator<Item = &'a str>) {
 }
 
 /// Runs on the session thread: SQL*Plus commands, the statement, DBMS output.
-fn exec_step(db: &mut dyn Db, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Step> {
+/// With `schema` (single statements), a single-table query gets a hidden row id
+/// so its rows can be edited.
+fn exec_step(db: &mut dyn Db, sql: &str, binds: &[(String, Option<String>)], fetch: usize, schema: Option<&str>) -> R<Step> {
     let t0 = Instant::now();
     let d = db.dialect();
     let words = sql::leading_words(sql, d, 3);
     let mut serveroutput = None;
+    let mut edit = None;
     let outcome = if d == Dialect::Oracle && sql::is_sqlplus(&words) {
         sqlplus(db, sql, &words, &mut serveroutput, fetch)
+    } else if let Some(schema) = schema
+        && let Some(shape) = sql::single_table_select(sql, d)
+        && let Some((o, keys)) = exec_with_row_id(db, sql, binds, fetch, schema, &shape)
+    {
+        edit = Some((shape.table, keys));
+        Ok(o)
     } else {
         db.exec(sql, binds, fetch)
     };
     let output = db.take_output().unwrap_or_default();
-    Ok(Step { outcome, output, ms: t0.elapsed().as_millis() as u64, serveroutput })
+    Ok(Step { outcome, output, ms: t0.elapsed().as_millis() as u64, serveroutput, edit })
+}
+
+/// The query with a row id column in front; `None` when that does not run
+/// (views, aggregates, a MySQL table without primary key), so the plain query runs.
+fn exec_with_row_id(
+    db: &mut dyn Db,
+    sql: &str,
+    binds: &[(String, Option<String>)],
+    fetch: usize,
+    schema: &str,
+    shape: &sql::SelectShape,
+) -> Option<(Outcome, Vec<String>)> {
+    let d = db.dialect();
+    let mut keys = Vec::new();
+    let rid = match d {
+        Dialect::Oracle => "ROWID AS \"ROWID$\"".to_string(),
+        Dialect::Postgres => "ctid::text AS \"ctid$\"".to_string(),
+        Dialect::MySql => {
+            let parts: Vec<&str> = shape.table.split('.').map(|p| p.trim_matches(|c| c == '`' || c == '"')).collect();
+            let (s, n) = match parts.as_slice() {
+                [s, n] => (s.to_string(), n.to_string()),
+                _ => (schema.to_string(), parts[0].to_string()),
+            };
+            let cols = db.info(&ObjRef { kind: ObjKind::Table, schema: s, name: n }, InfoTab::Columns).ok()?;
+            keys = (0..cols.rows.len()).filter(|&r| cols.text(r, 4) == "PK").map(|r| cols.text(r, 0).to_string()).collect();
+            if keys.is_empty() {
+                return None;
+            }
+            let k: Vec<String> = keys.iter().map(|k| sql::ident(k, d)).collect();
+            format!("CONCAT_WS(CHAR(0 USING utf8mb4), {}) AS `key$`", k.join(", "))
+        }
+    };
+    match db.try_exec(&sql::with_row_id(sql, shape, &rid), binds, fetch) {
+        Ok(o @ Outcome::Rows { .. }) => Some((o, keys)),
+        _ => None,
+    }
 }
 
 fn sqlplus(db: &mut dyn Db, sql: &str, words: &[String], serveroutput: &mut Option<bool>, fetch: usize) -> R<Outcome> {
@@ -359,7 +411,7 @@ impl Worksheet {
                 let Some(r) = task.poll() else { return };
                 let item = item.clone();
                 run.current = None;
-                let step = r.unwrap_or_else(|e| Step { outcome: Err(e), output: Vec::new(), ms: 0, serveroutput: None });
+                let step = r.unwrap_or_else(|e| Step { outcome: Err(e), output: Vec::new(), ms: 0, serveroutput: None, edit: None });
                 self.finish_step(st, item, step);
                 continue;
             }
@@ -406,7 +458,8 @@ impl Worksheet {
             if run.done == 0 {
                 run.started = Instant::now(); // not counting the wait for a connection or binds
             }
-            let task = sess.run(&ctx, move |db| exec_step(db, &sql, &binds, n));
+            let schema = (!run.script).then(|| sess.schema.clone());
+            let task = sess.run(&ctx, move |db| exec_step(db, &sql, &binds, n, schema.as_deref()));
             run.current = Some((item, task));
         }
     }
@@ -429,6 +482,7 @@ impl Worksheet {
             self.script.push_str(if on { "Server output is on.\n" } else { "Server output is off.\n" });
         }
         let ok = step.outcome.is_ok();
+        let edit = step.edit.clone();
         st.store.add_history(HistoryItem {
             at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             conn: st.conn_name(&conn),
@@ -453,7 +507,12 @@ impl Worksheet {
                     self.pane = Pane::Script;
                 } else {
                     let first = item.sql.lines().next().unwrap_or("").to_string();
-                    self.results.push(ResultTab { grid: Grid::new(table, more, tag), sql: first, fetch: None, fetch_all: false });
+                    let mut grid = Grid::new(table, more, tag);
+                    if edit.is_some() {
+                        grid.hidden = 1;
+                        grid.edits = Some(Default::default());
+                    }
+                    self.results.push(ResultTab { grid, sql: first, full: item.sql.clone(), start: item.start, fetch: None, fetch_all: false, edit, save: None });
                     self.active_result = self.results.len() - 1;
                     self.pane = Pane::Results;
                 }
@@ -650,7 +709,24 @@ impl Worksheet {
 
     fn poll_tasks(&mut self, st: &mut State) {
         let ctx = st.ctx.clone();
+        let mut rerun = None;
         for rt in &mut self.results {
+            if let Some(r) = rt.save.as_mut().and_then(|t| t.poll()) {
+                rt.save = None;
+                match r {
+                    Ok(msgs) => {
+                        let conn = self.conn.clone().unwrap_or_default();
+                        let autocommit = st.conns.get(&conn).is_some_and(|l| l.autocommit);
+                        if !autocommit {
+                            st.live(&conn).tx_pending = true;
+                        }
+                        let note = if autocommit { "" } else { " Commit to make them permanent." };
+                        st.toast(format!("{} change(s) saved.{note}", msgs.len()), ToastKind::Info);
+                        rerun = Some((rt.full.clone(), rt.start));
+                    }
+                    Err(e) => st.toast(format!("Saving failed: {}", e.msg), ToastKind::Error),
+                }
+            }
             if let Some(r) = rt.fetch.as_mut().and_then(|t| t.poll()) {
                 rt.fetch = None;
                 match r {
@@ -674,6 +750,16 @@ impl Worksheet {
                     }
                 }
             }
+        }
+        if let Some((sql, start)) = rerun
+            && let Some(conn) = self.conn.clone()
+            && self.run.is_none()
+        {
+            // fresh rows, with row ids for the rows just added
+            self.results.clear();
+            self.active_result = 0;
+            let queue = VecDeque::from([Item { sql, start, binds: None }]);
+            self.run = Some(Run { conn, queue, current: None, script: false, started: Instant::now(), done: 0, errors: 0 });
         }
         if let Some((start, t)) = self.plan_task.as_mut()
             && let Some(r) = t.poll()
@@ -732,6 +818,23 @@ impl Worksheet {
             if self.conn != before {
                 if let Some(c) = self.conn.clone() {
                     st.connect(&c);
+                }
+            }
+            if let Some(c) = self.conn.clone() {
+                let own = c.contains('#');
+                let pending = st.conns.get(&c).is_some_and(|l| l.tx_pending);
+                let toggle = egui::Button::selectable(own, icon::ARROWS_SPLIT);
+                let tip = if pending {
+                    "Own session: commit or roll back first"
+                } else {
+                    "Own session: run this worksheet in a separate database session, with its own transaction (unshared worksheet)"
+                };
+                if ui.add_enabled(!running && !pending, toggle).on_hover_text(tip).clicked() {
+                    let next = if own { crate::store::base_id(&c).to_string() } else { format!("{c}#ws{}", self.id) };
+                    // open results page through the old session's cursors
+                    self.results.clear();
+                    st.connect(&next);
+                    self.conn = Some(next);
                 }
             }
             let connected = self.conn.as_deref().is_some_and(|c| st.main(c).is_some());
@@ -824,6 +927,23 @@ impl Worksheet {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.pane {
                 Pane::Results => {
                     if let Some(rt) = self.results.get_mut(self.active_result) {
+                        let dirty = rt.grid.edits.as_ref().is_some_and(|e| !e.is_empty());
+                        if dirty && rt.save.is_none() {
+                            if theme::primary(ui, format!("{}  Save", icon::FLOPPY_DISK)).on_hover_text("Write the changed rows to the table").clicked()
+                                && let Some((table, keys)) = rt.edit.clone()
+                                && let Some(conn) = self.conn.clone()
+                                && let Some(s) = st.main(&conn)
+                            {
+                                let stmts = crate::objview::edit_statements(&rt.grid, s.dialect, &table, &keys);
+                                rt.save = Some(s.run(&st.ctx, move |db| crate::objview::apply_edits(db, &stmts)));
+                            }
+                            if ui.button("Revert").clicked() {
+                                rt.grid.revert();
+                            }
+                        }
+                        if rt.save.is_some() {
+                            ui.spinner();
+                        }
                         if ui.button(icon::EXPORT).on_hover_text("Export").clicked() {
                             self.export = Some((self.active_result, ExportDlg::default()));
                         }
@@ -929,7 +1049,9 @@ impl Worksheet {
             ui.add_space(6.0);
             egui::Grid::new("binds").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
                 for i in 0..bp.names.len() {
-                    ui.label(RichText::new(format!(":{}", bp.names[i])).monospace());
+                    // positional parameters ($1, ?) are named by number
+                    let label = if bp.names[i].parse::<usize>().is_ok() { format!("#{}", bp.names[i]) } else { format!(":{}", bp.names[i]) };
+                    ui.label(RichText::new(label).monospace());
                     let r = ui.add_enabled_ui(!bp.nulls[i], |ui| ui.add_sized([240.0, 24.0], egui::TextEdit::singleline(&mut bp.values[i]))).inner;
                     if i == 0 {
                         theme::autofocus(ui, &r);
@@ -1031,6 +1153,48 @@ fn text_pane(ui: &mut egui::Ui, text: &str, font: f32, empty: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_editable_results() {
+        use crate::db::ConnectParams;
+        let p = |d, port, svc: &str, user: &str, pw: &str| ConnectParams {
+            dialect: Some(d),
+            host: "127.0.0.1".into(),
+            port,
+            service: svc.into(),
+            user: user.into(),
+            password: pw.into(),
+            ..Default::default()
+        };
+        let mut ora = crate::db::oracle::connect(&p(Dialect::Oracle, 1521, "FREEPDB1", "demo", "demo")).unwrap().db;
+        let step = exec_step(ora.as_mut(), "select * from emp e where deptno = 10", &[], 50, Some("DEMO")).unwrap();
+        assert_eq!(step.edit.as_ref().map(|e| e.0.as_str()), Some("emp"));
+        let Ok(Outcome::Rows { table, .. }) = step.outcome else { panic!() };
+        assert_eq!((table.cols[0].name.as_str(), table.cols[1].name.as_str()), ("ROWID$", "EMPNO"));
+        // aggregates fall back to the plain query
+        let step = exec_step(ora.as_mut(), "select count(*) from emp", &[], 50, Some("DEMO")).unwrap();
+        assert!(step.edit.is_none() && step.outcome.is_ok());
+
+        let mut pg = crate::db::pg::connect(&p(Dialect::Postgres, 5433, "admin", "admin", "admin")).unwrap().db;
+        pg.exec("create table if not exists hematite_e (id int primary key, v text)", &[], 1).unwrap();
+        pg.set_autocommit(false);
+        pg.exec("insert into hematite_e values (1, 'a') on conflict do nothing", &[], 1).unwrap();
+        // a failed row-id attempt inside the open transaction must not abort it
+        let step = exec_step(pg.as_mut(), "select count(*) from hematite_e", &[], 50, Some("public")).unwrap();
+        assert!(step.edit.is_none() && step.outcome.is_ok(), "{:?}", step.outcome.err().map(|e| e.msg));
+        let step = exec_step(pg.as_mut(), "select * from hematite_e", &[], 50, Some("public")).unwrap();
+        assert!(step.edit.is_some());
+        pg.rollback().unwrap();
+        pg.set_autocommit(true);
+        pg.exec("drop table hematite_e", &[], 1).unwrap();
+
+        let mut my = crate::db::mysql::connect(&p(Dialect::MySql, 3307, "demo", "demo", "demo")).unwrap().db;
+        let step = exec_step(my.as_mut(), "SELECT * FROM hematite_t ORDER BY id LIMIT 3", &[], 50, Some("demo")).unwrap();
+        assert_eq!(step.edit, Some(("hematite_t".to_string(), vec!["id".to_string()])));
+        let Ok(Outcome::Rows { table, .. }) = step.outcome else { panic!() };
+        assert_eq!((table.cols[0].name.as_str(), table.text(0, 0)), ("key$", "1"));
+    }
 
     #[test]
     fn aliases_and_tables() {

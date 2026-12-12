@@ -159,6 +159,25 @@ pub fn edit_statements(g: &Grid, d: Dialect, target: &str, keys: &[String]) -> V
     out
 }
 
+/// Run the statements from [`edit_statements`]; an UPDATE or DELETE that
+/// does not hit exactly one row stops with an error.
+pub fn apply_edits(db: &mut dyn crate::db::Db, stmts: &[(String, Vec<(String, Option<String>)>, bool)]) -> crate::db::R<Vec<String>> {
+    let mut msgs = Vec::new();
+    for (i, (sql, binds, exact)) in stmts.iter().enumerate() {
+        match db.exec(sql, binds, 1)? {
+            Outcome::Count { n, .. } if *exact && n != 1 => {
+                return Err(crate::db::DbError::new(format!(
+                    "Change {} touched {n} rows instead of 1; the row was changed or deleted by someone else. Refresh and try again.",
+                    i + 1
+                )));
+            }
+            Outcome::Count { n, verb } => msgs.push(sql::rows_message(n, verb)),
+            _ => msgs.push(String::new()),
+        }
+    }
+    Ok(msgs)
+}
+
 impl ObjectView {
     pub fn new(conn: String, obj: ObjRef, d: Dialect) -> ObjectView {
         let id = next_id();
@@ -501,22 +520,7 @@ impl ObjectView {
         {
             let stmts = edit_statements(g, self.d, &self.target(), &self.data.keys);
             if !stmts.is_empty() {
-                self.data.save = Some(s.run(&st.ctx, move |db| {
-                    let mut msgs = Vec::new();
-                    for (i, (sql, binds, exact)) in stmts.iter().enumerate() {
-                        match db.exec(sql, binds, 1)? {
-                            Outcome::Count { n, .. } if *exact && n != 1 => {
-                                return Err(crate::db::DbError::new(format!(
-                                    "Change {} touched {n} rows instead of 1; the row was changed or deleted by someone else. Refresh and try again.",
-                                    i + 1
-                                )));
-                            }
-                            Outcome::Count { n, verb } => msgs.push(sql::rows_message(n, verb)),
-                            _ => msgs.push(String::new()),
-                        }
-                    }
-                    Ok(msgs)
-                }));
+                self.data.save = Some(s.run(&st.ctx, move |db| apply_edits(db, &stmts)));
             }
         }
         ui.separator();

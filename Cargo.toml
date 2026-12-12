@@ -23,6 +23,9 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlformat = "0.5"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
+rust_xlsxwriter = "0.105"
+csv = "1"
+calamine = { version = "0.40", default-features = false, features = ["dates"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

@@ -342,7 +342,14 @@ impl Db for My {
         Dialect::MySql
     }
 
-    fn exec(&mut self, sql: &str, _binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome> {
+    fn exec(&mut self, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome> {
+        let inlined;
+        let sql = if binds.is_empty() {
+            sql
+        } else {
+            inlined = sql::inline_binds(sql, Dialect::MySql, binds);
+            &inlined
+        };
         self.run(sql, fetch).map_err(|mut e| {
             e.offset = error_offset(sql, &e.msg);
             e

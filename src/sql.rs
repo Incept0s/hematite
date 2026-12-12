@@ -358,14 +358,26 @@ pub fn statement_at(stmts: &[Stmt], cursor: usize) -> Option<Stmt> {
     best
 }
 
-/// Bind variables (`:name`) of an Oracle statement, unique, in order.
+/// Bind variables of a statement, unique, in order: Oracle `:name`,
+/// PostgreSQL `$1`, MySQL `?` (named "1", "2", ... by position).
 /// Trigger bodies use `:new`/`:old`, so CREATE statements have none.
 pub fn binds(stmt: &str, d: Dialect) -> Vec<String> {
-    if d != Dialect::Oracle || leading_words(stmt, d, 1).first().is_some_and(|w| w == "CREATE") {
+    if leading_words(stmt, d, 1).first().is_some_and(|w| w == "CREATE") {
         return Vec::new();
     }
     let mut out: Vec<String> = Vec::new();
-    for t in tokenize(stmt, d) {
+    let toks = tokenize(stmt, d);
+    if d == Dialect::MySql {
+        let n = toks.iter().filter(|t| t.kind == Tok::Op && &stmt[t.start..t.end] == "?").count();
+        return (1..=n).map(|i| i.to_string()).collect();
+    }
+    if d == Dialect::Postgres {
+        let mut n: Vec<usize> = toks.iter().filter(|t| t.kind == Tok::Bind).filter_map(|t| stmt[t.start + 1..t.end].parse().ok()).collect();
+        n.sort_unstable();
+        n.dedup();
+        return n.into_iter().map(|i| i.to_string()).collect();
+    }
+    for t in toks {
         if t.kind == Tok::Bind {
             let name = stmt[t.start + 1..t.end].to_string();
             if !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
@@ -503,6 +515,33 @@ pub fn qualified(schema: &str, name: &str, d: Dialect) -> String {
     format!("{}.{}", ident(schema, d), ident(name, d))
 }
 
+/// PostgreSQL `$n` / MySQL `?` parameters replaced by literals from `binds`
+/// (named by position, as [`binds`] returns them).
+pub fn inline_binds(stmt: &str, d: Dialect, binds: &[(String, Option<String>)]) -> String {
+    let value = |name: &str| match binds.iter().find(|(n, _)| n == name) {
+        Some((_, Some(v))) => literal_in(v, d),
+        _ => "NULL".to_string(),
+    };
+    let mut out = String::with_capacity(stmt.len());
+    let (mut last, mut pos) = (0, 0);
+    for t in tokenize(stmt, d) {
+        let text = &stmt[t.start..t.end];
+        let name = match (d, t.kind) {
+            (Dialect::Postgres, Tok::Bind) => text[1..].to_string(),
+            (Dialect::MySql, Tok::Op) if text == "?" => {
+                pos += 1;
+                pos.to_string()
+            }
+            _ => continue,
+        };
+        out.push_str(&stmt[last..t.start]);
+        out.push_str(&value(&name));
+        last = t.end;
+    }
+    out.push_str(&stmt[last..]);
+    out
+}
+
 pub fn literal(v: &str) -> String {
     format!("'{}'", v.replace('\'', "''"))
 }
@@ -510,6 +549,97 @@ pub fn literal(v: &str) -> String {
 /// String literal for a dialect: MySQL also reads backslash escapes.
 pub fn literal_in(v: &str, d: Dialect) -> String {
     if d == Dialect::MySql { literal(&v.replace('\\', "\\\\")) } else { literal(v) }
+}
+
+/// A `SELECT ... FROM one_table [alias] [WHERE/ORDER BY/...]` that can carry a
+/// row id: no joins, grouping, DISTINCT, set operators or subqueries in FROM.
+#[derive(Debug, PartialEq)]
+pub struct SelectShape {
+    /// The table as written (maybe qualified and quoted).
+    pub table: String,
+    /// Where a row id column goes: after SELECT and any hint comment.
+    pub insert_at: usize,
+    /// A leading bare `*`, which then needs a qualifier.
+    pub star: Option<usize>,
+    /// Alias or table name for that qualifier.
+    pub qualifier: String,
+}
+
+pub fn single_table_select(stmt: &str, d: Dialect) -> Option<SelectShape> {
+    let toks: Vec<Token> = tokenize(stmt, d).into_iter().filter(|t| t.kind != Tok::Space).collect();
+    let text = |t: &Token| &stmt[t.start..t.end];
+    let up = |t: &Token| text(t).to_uppercase();
+    let first = toks.iter().position(|t| t.kind != Tok::Comment)?;
+    if up(&toks[first]) != "SELECT" {
+        return None;
+    }
+    let mut insert_at = toks[first].end;
+    let mut i = first + 1;
+    while toks.get(i).is_some_and(|t| t.kind == Tok::Comment) {
+        insert_at = toks[i].end;
+        i += 1;
+    }
+    let star = toks.get(i).filter(|t| text(t) == "*").map(|t| t.start);
+    const NO: &[&str] = &["DISTINCT", "UNIQUE", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT", "MINUS", "JOIN", "CONNECT", "PIVOT", "UNPIVOT", "MODEL", "WINDOW", "INTO"];
+    let mut depth = 0;
+    let mut from = None;
+    for (j, t) in toks.iter().enumerate().skip(i) {
+        match text(t) {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ if depth == 0 && t.kind == Tok::Word => {
+                let w = up(t);
+                if NO.contains(&w.as_str()) {
+                    return None;
+                }
+                if w == "FROM" && from.is_none() {
+                    from = Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut j = from? + 1;
+    // table: name or schema.name
+    let start = toks.get(j).filter(|t| matches!(t.kind, Tok::Word | Tok::Quoted))?.start;
+    let mut end = toks[j].end;
+    j += 1;
+    while toks.get(j).is_some_and(|t| text(t) == ".") && toks.get(j + 1).is_some_and(|t| matches!(t.kind, Tok::Word | Tok::Quoted)) {
+        end = toks[j + 1].end;
+        j += 2;
+    }
+    let table = stmt[start..end].to_string();
+    const AFTER: &[&str] = &["WHERE", "ORDER", "FETCH", "FOR", "LIMIT", "OFFSET"];
+    let mut qualifier = table.clone();
+    if toks.get(j).is_some_and(|t| up(t) == "AS") {
+        j += 1;
+    }
+    if let Some(t) = toks.get(j).filter(|t| matches!(t.kind, Tok::Word | Tok::Quoted) && !AFTER.contains(&up(t).as_str())) {
+        qualifier = text(t).to_string();
+        j += 1;
+    }
+    // what follows the table must be a plain clause (or nothing, or a terminator)
+    match toks.get(j) {
+        None => {}
+        Some(t) if text(t) == ";" => {}
+        Some(t) if t.kind == Tok::Word && AFTER.contains(&up(t).as_str()) => {}
+        _ => return None,
+    }
+    Some(SelectShape { table, insert_at, star, qualifier })
+}
+
+/// The statement with `rid` as its first column; a bare `*` becomes `qualifier.*`.
+pub fn with_row_id(stmt: &str, s: &SelectShape, rid: &str) -> String {
+    let mut out = format!("{} {rid},", &stmt[..s.insert_at]);
+    match s.star {
+        Some(p) => {
+            out.push_str(&stmt[s.insert_at..p]);
+            out.push_str(&format!("{}.*", s.qualifier));
+            out.push_str(&stmt[p + 1..]);
+        }
+        None => out.push_str(&stmt[s.insert_at..]),
+    }
+    out
 }
 
 /// Line and column (1-based) of a byte offset.
@@ -612,6 +742,31 @@ mod tests {
     }
 
     #[test]
+    fn row_id_injection() {
+        let s = single_table_select("select * from scott.emp e where deptno = 10 order by 1", Dialect::Oracle).unwrap();
+        assert_eq!((s.table.as_str(), s.qualifier.as_str()), ("scott.emp", "e"));
+        assert_eq!(with_row_id("select * from scott.emp e where deptno = 10 order by 1", &s, "ROWID AS \"ROWID$\""), "select ROWID AS \"ROWID$\", e.* from scott.emp e where deptno = 10 order by 1");
+        let q = "SELECT /*+ first_rows */ ename, sal FROM emp";
+        let s = single_table_select(q, Dialect::Oracle).unwrap();
+        assert_eq!(with_row_id(q, &s, "ROWID"), "SELECT /*+ first_rows */ ROWID, ename, sal FROM emp");
+        assert_eq!(single_table_select("select * from t as x limit 5", Dialect::Postgres).unwrap().qualifier, "x");
+        for no in [
+            "select a from t join u on 1 = 1",
+            "select a from t, u",
+            "select distinct a from t",
+            "select a, count(*) from t group by a",
+            "select a from (select a from t)",
+            "select a from t union select a from u",
+            "with x as (select 1 from dual) select * from x",
+            "update t set a = 1",
+        ] {
+            assert_eq!(single_table_select(no, Dialect::Oracle), None, "{no}");
+        }
+        // subqueries elsewhere are fine
+        assert!(single_table_select("select a from t where b in (select b from u)", Dialect::Oracle).is_some());
+    }
+
+    #[test]
     fn mysql_delimiter_and_quotes() {
         let s = "select 'a\\'; b', `x;y` from t; # c;\nDELIMITER //\ncreate procedure p()\nbegin\n  select 1;\n\n  select 2;\nend //\nDELIMITER ;\nselect \"q;\" from t;";
         let st = texts(s, Dialect::MySql);
@@ -645,6 +800,11 @@ mod tests {
         assert_eq!(binds("select * from t where a = :a and b = :B and c = :a and d := 1", Dialect::Oracle), ["a", "B"]);
         assert!(binds("create trigger x before insert on t for each row begin :new.a := 1; end;", Dialect::Oracle).is_empty());
         assert!(binds("select '::x', a::int from t", Dialect::Postgres).is_empty());
+        assert_eq!(binds("select $2, $1, $2 from t", Dialect::Postgres), ["1", "2"]);
+        assert_eq!(binds("select ? from t where a = ? and b = '?'", Dialect::MySql), ["1", "2"]);
+        let b = [("1".to_string(), Some("it's".to_string())), ("2".to_string(), None)];
+        assert_eq!(inline_binds("select $1, $2::int", Dialect::Postgres, &b), "select 'it''s', NULL::int");
+        assert_eq!(inline_binds("select ? from t where a = ?", Dialect::MySql, &b), "select 'it''s' from t where a = NULL");
     }
 
     #[test]

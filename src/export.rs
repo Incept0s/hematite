@@ -11,10 +11,12 @@ pub enum Format {
     Insert,
     Markdown,
     Html,
+    Xlsx,
 }
 
 impl Format {
-    pub const ALL: [Format; 6] = [Format::Csv, Format::Tsv, Format::Json, Format::Insert, Format::Markdown, Format::Html];
+    pub const ALL: [Format; 7] =
+        [Format::Csv, Format::Tsv, Format::Xlsx, Format::Json, Format::Insert, Format::Markdown, Format::Html];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -24,6 +26,7 @@ impl Format {
             Format::Insert => "SQL INSERT statements",
             Format::Markdown => "Markdown table",
             Format::Html => "HTML table",
+            Format::Xlsx => "Excel workbook",
         }
     }
 
@@ -35,6 +38,7 @@ impl Format {
             Format::Insert => "sql",
             Format::Markdown => "md",
             Format::Html => "html",
+            Format::Xlsx => "xlsx",
         }
     }
 }
@@ -66,7 +70,7 @@ pub fn sql_value(v: &Cell, col: &Col, d: Dialect) -> String {
             return format!("TO_TIMESTAMP({}, 'YYYY-MM-DD HH24:MI:SS.FF')", sql::literal(v));
         }
     }
-    sql::literal(v)
+    sql::literal_in(v, d)
 }
 
 pub fn render<'a>(
@@ -80,7 +84,8 @@ pub fn render<'a>(
     let mut out = String::new();
     let text = |c: &Cell| c.clone().unwrap_or_default();
     match fmt {
-        Format::Csv | Format::Tsv => {
+        // a workbook is binary (see `xlsx`); as text it copies as tab-separated
+        Format::Csv | Format::Tsv | Format::Xlsx => {
             let sep = if fmt == Format::Csv { ',' } else { '\t' };
             let line = |vals: Vec<String>| vals.iter().map(|v| csv_field(v, sep)).collect::<Vec<_>>().join(&sep.to_string());
             if headers {
@@ -149,6 +154,31 @@ pub fn render<'a>(
     out
 }
 
+/// Rows as an Excel workbook: bold, frozen header row; numbers stay numbers.
+pub fn xlsx(cols: &[Col], rows: &[Vec<Cell>]) -> Result<Vec<u8>, String> {
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    let bold = rust_xlsxwriter::Format::new().set_bold();
+    let err = |e: rust_xlsxwriter::XlsxError| e.to_string();
+    for (c, col) in cols.iter().enumerate() {
+        ws.write_string_with_format(0, c as u16, &col.name, &bold).map_err(err)?;
+    }
+    for (r, row) in rows.iter().enumerate() {
+        let r = r as u32 + 1;
+        for (c, (v, col)) in row.iter().zip(cols).enumerate() {
+            let Some(v) = v else { continue };
+            match v.parse::<f64>() {
+                Ok(n) if col.numeric && n.is_finite() => ws.write_number(r, c as u16, n),
+                _ => ws.write_string(r, c as u16, v),
+            }
+            .map_err(err)?;
+        }
+    }
+    ws.set_freeze_panes(1, 0).map_err(err)?;
+    ws.autofit();
+    wb.save_to_buffer().map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +218,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v[1]["ID"], serde_json::json!(2.5));
         assert_eq!(v[1]["NAME"], serde_json::Value::Null);
+        let x = xlsx(&cols(), &r).unwrap();
+        assert_eq!(&x[..2], b"PK", "a zip container");
     }
 }

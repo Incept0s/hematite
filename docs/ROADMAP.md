@@ -21,12 +21,12 @@ support is an MCP server only, with no API key inside Hematite.
 - [ ] GitHub repo (private), CI for Linux and macOS, unsigned `.app` in a `.dmg`
 
 ## 3. Data
-- [ ] Edit query results in worksheets (single-table queries with ROWID/ctid/PK)
-- [ ] Data import: CSV, TSV, XLSX, JSON into a new or existing table, column mapping
-- [ ] XLSX export
-- [ ] Create/alter dialogs: table, view, index, sequence, with DDL preview
-- [ ] PostgreSQL and MySQL bind prompts
-- [ ] Optional separate session per worksheet
+- [x] Edit query results in worksheets (single-table queries with ROWID/ctid/PK)
+- [x] Data import: CSV, TSV, XLSX, JSON into a new or existing table, column mapping
+- [x] XLSX export
+- [x] Create/alter dialogs: table, view, index, sequence, with DDL preview
+- [x] PostgreSQL and MySQL bind prompts
+- [x] Optional separate session per worksheet
 
 ## 4. Oracle tools
 - [ ] Autotrace (DISPLAY_CURSOR ALLSTATS LAST + session statistics)
