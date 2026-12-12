@@ -5,7 +5,7 @@ use crate::app::{Action, Confirm, State};
 use crate::db::{InfoTab, ObjKind, ObjRef, Table, Task};
 use crate::sql::{self, Dialect};
 use crate::theme;
-use egui::{Color32, Id, RichText, Sense};
+use egui::{Color32, Id, Key, Modifiers, RichText, Sense};
 use egui_phosphor::regular as icon;
 use std::collections::HashMap;
 
@@ -96,6 +96,56 @@ fn kinds(d: Dialect) -> &'static [ObjKind] {
     }
 }
 
+/// Rows drawn this frame in order: (row id, widget id, depth), for the keys.
+const ROWS: &str = "tree_rows";
+/// Row that Enter activated, or that the Right key opened.
+const ACTIVATE: &str = "tree_activate";
+const KEY_OPEN: &str = "tree_key_open";
+
+/// The flag `name` is set for row `id`; clears it.
+fn take_flag(ui: &egui::Ui, name: &str, id: Id) -> bool {
+    ui.data_mut(|d| {
+        let hit = d.get_temp::<Id>(Id::unique(name)) == Some(id);
+        if hit {
+            d.remove::<Id>(Id::unique(name));
+        }
+        hit
+    })
+}
+
+/// Arrow keys and Enter on a focused row, using the rows of the last frame:
+/// Up/Down move, Right opens, Left closes or goes to the parent, Enter acts
+/// like a double click.
+fn keyboard(ui: &egui::Ui) {
+    let rows: Vec<(Id, Id, usize)> = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<(Id, Id, usize)>>(Id::unique(ROWS))));
+    let Some(focus) = ui.memory(|m| m.focused()) else { return };
+    let Some(pos) = rows.iter().position(|r| r.1 == focus) else { return };
+    let k = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+    let (down, up, right, left, enter) = (k(Key::ArrowDown), k(Key::ArrowUp), k(Key::ArrowRight), k(Key::ArrowLeft), k(Key::Enter));
+    let go = |j: usize| {
+        ui.data_mut(|d| d.insert_temp(Id::unique("tree_selected"), rows[j].0));
+        ui.memory_mut(|m| m.request_focus(rows[j].1));
+    };
+    let (id, _, depth) = rows[pos];
+    let open = ui.data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
+    if down && pos + 1 < rows.len() {
+        go(pos + 1);
+    } else if up && pos > 0 {
+        go(pos - 1);
+    } else if right && !open {
+        ui.data_mut(|d| {
+            d.insert_persisted(id, true);
+            d.insert_temp(Id::unique(KEY_OPEN), id);
+        });
+    } else if left && open {
+        ui.data_mut(|d| d.insert_persisted(id, false));
+    } else if left && let Some(parent) = rows[..pos].iter().rposition(|r| r.2 < depth) {
+        go(parent);
+    } else if enter {
+        ui.data_mut(|d| d.insert_temp(Id::unique(ACTIVATE), id));
+    }
+}
+
 /// One full-width tree row. A click selects it; on rows with `toggle_on_click`
 /// it also expands or collapses, otherwise only the caret does.
 #[allow(clippy::too_many_arguments)]
@@ -113,6 +163,19 @@ fn row(
     let sel_key = Id::unique("tree_selected");
     let mut open = ui.data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
+    ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<(Id, Id, usize)>>(Id::unique(ROWS)).push((id, resp.id, depth)));
+    if resp.clicked() || resp.secondary_clicked() {
+        // a clicked row takes the keyboard, so the arrow keys continue from it
+        resp.request_focus();
+    }
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    if resp.has_focus() {
+        // the tree handles the arrows; egui would move focus by position otherwise
+        let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
+    }
     let indent = rect.left() + 6.0 + depth as f32 * 16.0;
     let caret_hit = egui::Rect::from_min_max(egui::pos2(indent - 4.0, rect.top()), egui::pos2(indent + 16.0, rect.bottom()));
     if resp.clicked() || resp.secondary_clicked() {
@@ -196,6 +259,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
         st.store.conns.iter().map(|c| (c.id.clone(), c.name.clone(), c.summary(), c.color, c.dialect())).collect();
     let p = theme::of(ui);
     ui.spacing_mut().item_spacing.y = 1.0;
+    keyboard(ui);
     let needle = filter.to_lowercase();
     for (id, name, summary, color, d) in conns {
         let connected = st.main(&id).is_some();
@@ -213,11 +277,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
         }
         let (resp, open) = row(ui, rid, 0, true, true, glyph, gcolor, &name, if connected { "" } else { &summary });
         let resp = resp.on_hover_text(format!("{summary}\n{}", if connected { "Connected" } else { "Not connected" }));
-        if resp.clicked() && open && !connected && !connecting {
+        if (resp.clicked() || take_flag(ui, KEY_OPEN, rid)) && open && !connected && !connecting {
             st.live(&id).then.push(Action::EnsureSheet(id.clone()));
             st.connect(&id);
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() || take_flag(ui, ACTIVATE, rid) {
             ui.data_mut(|dm| dm.insert_persisted(rid, true));
             st.live(&id).then.push(Action::NewSheet { conn: Some(id.clone()), text: String::new(), path: None });
             if connected {
@@ -389,7 +453,7 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
     let oid = Id::unique(("obj", conn, schema, kind, name));
     let (glyph, color) = if valid { (kind_icon(kind), p.muted) } else { (icon::WARNING_CIRCLE, p.err) };
     let (resp, open) = row(ui, oid, depth, expandable, false, glyph, color, name, if valid { "" } else { "invalid" });
-    if resp.double_clicked() {
+    if resp.double_clicked() || take_flag(ui, ACTIVATE, oid) {
         st.actions.push(Action::OpenObject { conn: conn.to_string(), obj: obj.clone() });
     }
     let q = sql::qualified(schema, name, d);

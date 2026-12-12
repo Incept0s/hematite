@@ -62,4 +62,4 @@ support is an MCP server only, with no API key inside Hematite.
       read-only query) for Claude Code, Claude Desktop and Copilot
 
 ## 9. Smaller gaps
-- [ ] Keyboard navigation in the schema tree
+- [x] Keyboard navigation in the schema tree
