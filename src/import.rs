@@ -320,7 +320,7 @@ impl ImportDlg {
                         }));
                     }
                 });
-                if ui.checkbox(&mut self.header, "First row has column names").changed() {
+                if theme::check(ui, &mut self.header, "First row has column names").changed() {
                     self.load();
                 }
                 if let Some(e) = &self.error {
@@ -330,13 +330,13 @@ impl ImportDlg {
                 ui.label(format!("{} rows, {} columns", src.rows.len(), src.cols.len()));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.new_table, true, "New table");
-                    ui.radio_value(&mut self.new_table, false, "Existing table");
+                    theme::radio(ui, &mut self.new_table, true, "New table");
+                    theme::radio(ui, &mut self.new_table, false, "Existing table");
                 });
                 if self.new_table {
                     ui.horizontal(|ui| {
                         ui.label("Name");
-                        ui.text_edit_singleline(&mut self.table_name);
+                        ui.add(crate::theme::line_edit(&mut self.table_name));
                     });
                 } else {
                     egui::ComboBox::from_id_salt(("import_target", &self.conn))
@@ -355,19 +355,19 @@ impl ImportDlg {
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     egui::Grid::new(("import_cols", &self.conn)).num_columns(3).spacing([12.0, 4.0]).striped(true).show(ui, |ui| {
-                        ui.label(RichText::new("File column").strong());
-                        ui.label(RichText::new("Table column").strong());
-                        ui.label(RichText::new(if self.new_table { "Type" } else { "Sample" }).strong());
+                        ui.label(RichText::new("File column").font(crate::theme::semibold(13.0)).strong());
+                        ui.label(RichText::new("Table column").font(crate::theme::semibold(13.0)).strong());
+                        ui.label(RichText::new(if self.new_table { "Type" } else { "Sample" }).font(crate::theme::semibold(13.0)).strong());
                         ui.end_row();
                         for (i, name) in src.cols.iter().enumerate() {
                             ui.label(name);
                             if self.new_table {
                                 let c = &mut self.new_cols[i];
                                 ui.horizontal(|ui| {
-                                    ui.checkbox(&mut c.include, "");
-                                    ui.add_enabled(c.include, egui::TextEdit::singleline(&mut c.name).desired_width(180.0));
+                                    theme::check(ui, &mut c.include, "");
+                                    ui.add_enabled(c.include, crate::theme::line_edit(&mut c.name).desired_width(180.0));
                                 });
-                                ui.add_enabled(c.include, egui::TextEdit::singleline(&mut c.ty).desired_width(150.0));
+                                ui.add_enabled(c.include, crate::theme::line_edit(&mut c.ty).desired_width(150.0));
                             } else {
                                 let current = self.mapping.get(i).copied().flatten();
                                 egui::ComboBox::from_id_salt(("import_map", i))

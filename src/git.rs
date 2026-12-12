@@ -6,7 +6,7 @@ use crate::app::{State, ToastKind};
 use crate::db::{DbError, R, Task};
 use crate::theme;
 use egui::RichText;
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::path::{Path, PathBuf};
 
 fn git(dir: &Path, args: &[&str]) -> R<String> {
@@ -124,7 +124,7 @@ impl GitView {
         let busy = self.action.is_some();
         egui::Frame::new().inner_margin(egui::Margin::same(theme::CONTENT_PAD)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}  {}", icon::GIT_BRANCH, self.branch)).strong());
+                ui.label(RichText::new(format!("{}  {}", icon::GIT_BRANCH, self.branch)).font(crate::theme::semibold(13.0)).strong());
                 ui.label(RichText::new(self.dir.display().to_string()).color(p.muted));
                 if self.load.is_some() || busy {
                     ui.spinner();
@@ -157,7 +157,7 @@ impl GitView {
             egui::ScrollArea::vertical().id_salt(("git_files", self.id)).max_height(200.0).show(ui, |ui| {
                 for (i, (code, path, tick)) in self.files.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.checkbox(tick, "");
+                        theme::check(ui, tick, "");
                         let color = match code.trim() {
                             "??" => p.accent,
                             c if c.contains('D') => p.err,
@@ -182,7 +182,7 @@ impl GitView {
                 }));
             }
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.message).hint_text("Commit message").desired_width(420.0));
+                ui.add(crate::theme::line_edit(&mut self.message).hint_text("Commit message").desired_width(420.0));
                 let picked: Vec<String> = self.files.iter().filter(|f| f.2).map(|f| f.1.clone()).collect();
                 let ok = !busy && !picked.is_empty() && !self.message.trim().is_empty();
                 if ui.add_enabled(ok, egui::Button::new(RichText::new(format!("{}  Commit {}", icon::CHECK, picked.len())).color(p.on_accent)).fill(p.accent)).clicked() {

@@ -6,7 +6,7 @@ use crate::db::{InfoTab, ObjKind, ObjRef, Table, Task};
 use crate::sql::{self, Dialect};
 use crate::theme;
 use egui::{Color32, Id, Key, Modifiers, RichText, Sense};
-use egui_phosphor::regular as icon;
+use egui_phosphor::bold as icon;
 use std::collections::HashMap;
 
 pub enum Load<T> {
@@ -209,13 +209,24 @@ fn row(
     }
     let x = indent + 16.0;
     painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, glyph, font.clone(), color);
-    let r = painter.text(egui::pos2(x + 22.0, cy), egui::Align2::LEFT_CENTER, text, font.clone(), fg);
-    if !sub.is_empty() {
+    let right = rect.right() - 6.0;
+    let r = elided(&painter, egui::pos2(x + 22.0, cy), text, font.clone(), fg, right - x - 22.0);
+    if !sub.is_empty() && r.right() + 8.0 < right {
         let small = egui::FontId::proportional(font.size * 0.86);
-        painter.text(egui::pos2(r.right() + 8.0, cy), egui::Align2::LEFT_CENTER, sub, small, p.muted);
+        elided(&painter, egui::pos2(r.right() + 8.0, cy), sub, small, p.muted, right - r.right() - 8.0);
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, text));
     (resp, open)
+}
+
+/// Paint one line of text, cut with "…" where it would pass `max_w`.
+fn elided(painter: &egui::Painter, pos: egui::Pos2, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> egui::Rect {
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(0.0));
+    let galley = painter.layout_job(job);
+    let rect = egui::Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+    rect
 }
 
 fn message(ui: &mut egui::Ui, depth: usize, text: &str, color: Color32) {
@@ -329,6 +340,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
                 st.confirm = Some(Confirm {
                     title: "Delete connection?".into(),
                     text: format!("\"{name}\" and its saved password are removed. The database itself is not touched."),
+                    code: String::new(),
                     buttons: vec![("Delete".into(), Action::DeleteConn(id.clone()), true)],
                 });
             }
@@ -515,7 +527,8 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
             let stmt = drop_sql(d, &obj);
             st.confirm = Some(Confirm {
                 title: format!("Drop {}?", kind.oracle().to_lowercase()),
-                text: format!("This runs\n\n{stmt}\n\nand cannot be undone."),
+                text: "This runs the statement below. It cannot be undone.".into(),
+                code: stmt.clone(),
                 buttons: vec![("Drop".into(), Action::RunSql { conn: conn.to_string(), sql: stmt, refresh: Some((schema.to_string(), kind)) }, true)],
             });
         }

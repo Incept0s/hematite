@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1 (2026-12-12)
+
+A polish release: type, icons, contrast and alignment.
+
+* Inter and JetBrains Mono are built in, so every desktop gets the same type
+  (the desktop's own fonts stay as a fallback for other scripts). Text is a
+  little larger (13 px), titles and table headers are SemiBold.
+* Icons use Phosphor's bold weight, which matches the text instead of looking
+  faint next to it.
+* Contrast: fields and buttons have a visible edge; checkboxes and radio
+  buttons have a 3:1 outline and fill with the accent colour when ticked.
+* Text in fields lines up with the labels beside it.
+* The worksheet toolbar shows icons only when the window is too narrow for its
+  labels, instead of wrapping onto a second line.
+* Long names in the sidebar end with "…" instead of being cut off.
+* The find bar, object viewer and notebook line up with the toolbar; dialog
+  fields reach the right edge; the New table form has one label column.
+* Menus show shortcuts in a right-aligned column (Cmd on macOS). Escape closes
+  Settings, About, Keyboard shortcuts and SQL history.
+* Result grids: the header row has its own colour; the row-number header is
+  right-aligned.
+* Debugger: source lines are spaced like the editor and long lines scroll.
+* No scroll bar over the tabs when many tabs are open.
+* Drop and End session prompts show their SQL as code; About names MySQL.
+
 ## 0.2.0 (2026-12-12)
 
 * Windows 10 and 11 (x64), with a per-user MSI installer.

@@ -243,30 +243,31 @@ impl DdlDlg {
             let busy = self.run.is_some() || self.load.is_some();
             ui.add_enabled_ui(!busy, |ui| match &mut self.form {
                 Form::Table { name, cols, comment } => {
-                    ui.horizontal(|ui| {
+                    // one label column, as in the other forms
+                    egui::Grid::new(("ddl_table", &self.conn)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("Name");
-                        ui.add_enabled(!altering, egui::TextEdit::singleline(name).desired_width(260.0));
-                    });
-                    if !altering {
-                        ui.horizontal(|ui| {
+                        ui.add_enabled(!altering, crate::theme::line_edit(name).desired_width(400.0));
+                        ui.end_row();
+                        if !altering {
                             ui.label("Comment");
-                            ui.add(egui::TextEdit::singleline(comment).desired_width(400.0));
-                        });
-                    }
+                            ui.add(crate::theme::line_edit(comment).desired_width(400.0));
+                            ui.end_row();
+                        }
+                    });
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                         egui::Grid::new(("ddl_cols", &self.conn)).num_columns(6).spacing([8.0, 4.0]).show(ui, |ui| {
                             for h in ["Column", "Type", "", "Null", "Default", "Key"] {
-                                ui.label(RichText::new(h).strong());
+                                ui.label(RichText::new(h).font(crate::theme::semibold(13.0)).strong());
                             }
                             ui.end_row();
                             let types = TYPES.iter().find(|(td, _)| *td == d).map_or(&[][..], |(_, t)| *t);
                             for (i, c) in cols.iter_mut().enumerate() {
                                 // grids ignore desired_width, so fixed sizes
                                 let hint = if altering && i < self.orig.as_ref().map_or(0, Vec::len) { "(dropped)" } else { "" };
-                                ui.add_sized([170.0, 22.0], egui::TextEdit::singleline(&mut c.name).hint_text(hint));
-                                ui.add_sized([160.0, 22.0], egui::TextEdit::singleline(&mut c.ty));
-                                ui.menu_button(egui_phosphor::regular::CARET_DOWN, |ui| {
+                                ui.add_sized([170.0, 22.0], crate::theme::line_edit(&mut c.name).hint_text(hint));
+                                ui.add_sized([160.0, 22.0], crate::theme::line_edit(&mut c.ty));
+                                ui.menu_button(egui_phosphor::bold::CARET_DOWN, |ui| {
                                     for t in types {
                                         if ui.button(*t).clicked() {
                                             c.ty = t.to_string();
@@ -274,9 +275,9 @@ impl DdlDlg {
                                         }
                                     }
                                 });
-                                ui.checkbox(&mut c.nullable, "");
-                                ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut c.default));
-                                ui.add_enabled(!altering, egui::Checkbox::new(&mut c.pk, "PK"));
+                                theme::check(ui, &mut c.nullable, "");
+                                ui.add_sized([120.0, 22.0], crate::theme::line_edit(&mut c.default));
+                                ui.add_enabled_ui(!altering, |ui| theme::check(ui, &mut c.pk, "PK"));
                                 ui.end_row();
                             }
                         });
@@ -292,8 +293,8 @@ impl DdlDlg {
                 Form::View { name, query, replace } => {
                     ui.horizontal(|ui| {
                         ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(name).desired_width(260.0));
-                        ui.checkbox(replace, "Replace if it exists");
+                        ui.add(crate::theme::line_edit(name).desired_width(260.0));
+                        theme::check(ui, replace, "Replace if it exists");
                     });
                     ui.label("Query");
                     ui.add(egui::TextEdit::multiline(query).code_editor().desired_rows(8).desired_width(f32::INFINITY));
@@ -301,35 +302,35 @@ impl DdlDlg {
                 Form::Index { table, name, cols, unique } => {
                     egui::Grid::new(("ddl_idx", &self.conn)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("Table");
-                        ui.add(egui::TextEdit::singleline(table).desired_width(260.0));
+                        ui.add(crate::theme::line_edit(table).desired_width(260.0));
                         ui.end_row();
                         ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(name).desired_width(260.0));
+                        ui.add(crate::theme::line_edit(name).desired_width(260.0));
                         ui.end_row();
                         ui.label("Columns");
-                        ui.add(egui::TextEdit::singleline(cols).hint_text("a, b DESC").desired_width(260.0));
+                        ui.add(crate::theme::line_edit(cols).hint_text("a, b DESC").desired_width(260.0));
                         ui.end_row();
                         ui.label("");
-                        ui.checkbox(unique, "Unique");
+                        theme::check(ui, unique, "Unique");
                         ui.end_row();
                     });
                 }
                 Form::Sequence { name, start, increment } => {
                     egui::Grid::new(("ddl_seq", &self.conn)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(name).desired_width(260.0));
+                        ui.add(crate::theme::line_edit(name).desired_width(260.0));
                         ui.end_row();
                         ui.label("Start with");
-                        ui.add(egui::TextEdit::singleline(start).desired_width(100.0));
+                        ui.add(crate::theme::line_edit(start).desired_width(100.0));
                         ui.end_row();
                         ui.label("Increment by");
-                        ui.add(egui::TextEdit::singleline(increment).desired_width(100.0));
+                        ui.add(crate::theme::line_edit(increment).desired_width(100.0));
                         ui.end_row();
                     });
                 }
             });
             ui.add_space(8.0);
-            ui.label(RichText::new("SQL").strong());
+            ui.label(RichText::new("SQL").font(crate::theme::semibold(13.0)).strong());
             let mut preview = stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n\n");
             if preview.is_empty() {
                 preview = "-- nothing changed".into();
