@@ -362,7 +362,7 @@ Instant Client in `%LOCALAPPDATA%\Hematite`.
 
 ## Project status
 
-**0.2.1**. Built and tested against Oracle Database 23ai
+**0.2.2**. Built and tested against Oracle Database 23ai
 Free, PostgreSQL 18 and MySQL 8.4 on Fedora. The Windows and macOS builds are
 made and tested by CI and have not run on a real Windows PC or Mac yet. Intel
 Macs and ARM Windows are not built.

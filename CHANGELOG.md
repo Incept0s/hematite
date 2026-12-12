@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-12-13)
 
 * Third-party licenses: the full license texts of the bundled fonts (Inter,
   JetBrains Mono, Phosphor and egui's fallback fonts) are in
