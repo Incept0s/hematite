@@ -44,7 +44,14 @@ xattr -dr com.apple.quarantine /Applications/Hematite.app
 
 ### Linux (x86_64, X11 or Wayland)
 
-Download `hematite-…-linux-x86_64.tar.gz` from the [latest release](../../releases/latest), then:
+**Fedora 40 or newer:** download `hematite-…x86_64.rpm` from the
+[latest release](../../releases/latest), then:
+
+```bash
+sudo dnf install ./hematite-*.x86_64.rpm
+```
+
+**Other distributions:** download `hematite-…-linux-x86_64.tar.gz`, then:
 
 ```bash
 tar xzf hematite-*-linux-x86_64.tar.gz
@@ -52,8 +59,8 @@ cd hematite-*-linux-x86_64
 ./install.sh
 ```
 
-It installs for your user only (no root): `~/.local/bin/hematite`, the icons
-and a launcher. Make sure `~/.local/bin` is on your `PATH`.
+The tarball installs for your user only (no root): `~/.local/bin/hematite`,
+the icons and a launcher. Make sure `~/.local/bin` is on your `PATH`.
 
 <details>
 <summary><b>Build from source</b></summary>
@@ -91,7 +98,7 @@ scripts/macos-bundle.sh      # macOS: writes target/macos/Hematite-…-macos-arm
 <details>
 <summary><b>Uninstall</b></summary>
 
-Linux:
+RPM: `sudo dnf remove hematite`. Tarball install:
 
 ```bash
 rm ~/.local/bin/hematite ~/.local/share/applications/hematite.desktop

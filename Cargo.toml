@@ -32,6 +32,33 @@ egui_plot = "0.39"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 
+# `cargo generate-rpm` after a release build: Fedora package with the launcher and icons
+[package.metadata.generate-rpm]
+summary = "SQL workbench for Oracle, PostgreSQL and MySQL"
+url = "https://github.com/Incept0s/hematite"
+# library requirements read from the binary itself
+auto-req = "builtin"
+assets = [
+    { source = "target/release/hematite", dest = "/usr/bin/hematite", mode = "755" },
+    { source = "assets/hematite.desktop", dest = "/usr/share/applications/hematite.desktop", mode = "644" },
+    { source = "assets/hematite.svg", dest = "/usr/share/icons/hicolor/scalable/apps/hematite.svg", mode = "644" },
+    { source = "assets/hematite-16.png", dest = "/usr/share/icons/hicolor/16x16/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-24.png", dest = "/usr/share/icons/hicolor/24x24/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/hematite.png", mode = "644" },
+    { source = "assets/hematite-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/hematite.png", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/hematite/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/hematite/README.md", mode = "644", doc = true },
+]
+
+# saved passwords (secret-tool) and Oracle Instant Client; Hematite runs without them
+[package.metadata.generate-rpm.recommends]
+libsecret = "*"
+libaio = "*"
+
 [profile.release]
 lto = "thin"
 strip = true

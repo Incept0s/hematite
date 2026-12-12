@@ -2,10 +2,10 @@
 Type=Application
 Name=Hematite
 GenericName=SQL Workbench
-Comment=Query and browse Oracle and PostgreSQL databases
+Comment=Query and browse Oracle, PostgreSQL and MySQL databases
 Exec=hematite
 Icon=hematite
 Terminal=false
 Categories=Development;Database;
-Keywords=SQL;Oracle;PostgreSQL;database;query;
+Keywords=SQL;Oracle;PostgreSQL;MySQL;MariaDB;database;query;
 StartupWMClass=hematite
