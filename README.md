@@ -203,6 +203,17 @@ session for browsing, so a long query never blocks the schema tree.
 - **SQLcl console** for Oracle (Liquibase `lb`, `ddl` and the rest), when
   SQLcl is installed.
 
+### Updates
+
+Hematite looks for a new release when it starts and every 12 hours after. When
+there is one, a notification appears and the top bar shows **Update to …**.
+Click it, or open **Settings → Updates**, and choose **Update now**: Hematite
+downloads the release file for the way it was installed (MSI, app, AppImage,
+tarball, RPM or .deb), checks it against the release's `SHA256SUMS`, installs
+it and restarts. RPM and .deb updates ask for your password. **Help → Check for
+updates** checks right away. A copy built from source only reports new versions;
+update it with `git pull` and a new build.
+
 ## Keyboard shortcuts
 
 On macOS, <kbd>Cmd</kbd> takes the place of <kbd>Ctrl</kbd>.
@@ -247,9 +258,13 @@ effects cannot change data.
 
 - **Passwords are never written to disk.** They live in the Keychain, the
   Windows Credential Manager or the desktop keyring; the connection file holds everything else.
-- **Nothing leaves your computer on its own.** Hematite talks only to the
-  databases you connect to, and to oracle.com when you agree to download
-  Instant Client.
+- **No telemetry.** Hematite talks to the databases you connect to, to
+  oracle.com when you agree to download Instant Client, and to
+  `api.github.com` every 12 hours to look for a new release. That request
+  carries nothing about you or your databases (GitHub sees your IP address,
+  as with any web request). Turn it off under
+  **Settings → Updates**; updates are downloaded only when you click
+  **Update now**.
 - **Destructive actions ask first**: dropping objects, ending sessions, closing
   with uncommitted changes. Schema compare scripts leave drops commented out.
 
@@ -335,6 +350,7 @@ hematite mcp       the same drivers over stdin/stdout for AI tools
 | `~/.local/share/hematite/history.jsonl` | SQL history |
 | `~/.local/share/hematite/worksheets.json` | Open worksheets |
 | `~/.local/share/hematite/instantclient_*` | Downloaded Oracle Instant Client |
+| `~/.local/share/hematite/update` | The last downloaded update |
 
 `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are honoured. On macOS everything is in
 `~/Library/Application Support/Hematite`. On Windows the settings are in
@@ -344,14 +360,15 @@ Instant Client in `%LOCALAPPDATA%\Hematite`.
 
 ## Project status
 
-**0.1.0**, the first release. Built and tested against Oracle Database 23ai
+**0.2.0**. Built and tested against Oracle Database 23ai
 Free, PostgreSQL 18 and MySQL 8.4 on Fedora. The Windows and macOS builds are
 made and tested by CI and have not run on a real Windows PC or Mac yet. Intel
 Macs and ARM Windows are not built.
 
 Known limits: Kerberos works for Oracle only; closing a MySQL result with many
 unread rows reads the rest first; the SQLcl console and APEX export have not
-been tried against a real SQLcl or APEX.
+been tried against a real SQLcl or APEX; updating in place has been tried
+with the tarball only.
 
 ## Contributing
 

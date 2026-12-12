@@ -1,6 +1,6 @@
 [package]
 name = "hematite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "SQL workbench for Oracle, PostgreSQL and MySQL"
 repository = "https://github.com/Incept0s/hematite"
@@ -21,6 +21,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlformat = "0.5"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }

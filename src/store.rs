@@ -29,6 +29,18 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     c
 }
 
+/// Open a file or web page with the system's default program.
+pub fn open(target: impl AsRef<OsStr>) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = command(opener).arg(target).spawn();
+}
+
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var)
         .map(PathBuf::from)
@@ -150,6 +162,8 @@ pub struct Settings {
     pub tns_admin: String,
     /// SQLcl launcher (`sql`); empty means look on the PATH.
     pub sqlcl: String,
+    /// Ask GitHub for a newer release every 12 hours.
+    pub update_check: bool,
 }
 
 impl Default for Settings {
@@ -164,6 +178,7 @@ impl Default for Settings {
             sidebar: true,
             tns_admin: String::new(),
             sqlcl: String::new(),
+            update_check: true,
         }
     }
 }

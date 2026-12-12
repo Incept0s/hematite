@@ -23,6 +23,7 @@ mod sql;
 mod store;
 mod theme;
 mod tree;
+mod update;
 mod utplsql;
 mod worksheet;
 
