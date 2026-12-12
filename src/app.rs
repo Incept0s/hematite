@@ -63,6 +63,7 @@ pub enum Action {
     OpenDiagram { conn: String, schema: String },
     OpenCompare { conn: String, schema: String },
     CopyTable { conn: String, obj: ObjRef },
+    NewNotebook,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -345,6 +346,7 @@ pub enum Tab {
     Reports(Box<crate::reports::ReportsView>),
     Diagram(Box<crate::diagram::DiagramView>),
     Compare(Box<crate::diff::CompareView>),
+    Notebook(Box<crate::notebook::Notebook>),
 }
 
 impl Tab {
@@ -355,6 +357,7 @@ impl Tab {
             Tab::Reports(r) => r.id,
             Tab::Diagram(g) => g.id,
             Tab::Compare(c) => c.id,
+            Tab::Notebook(n) => n.id,
         }
     }
 }
@@ -374,6 +377,12 @@ impl TabViewer for State {
             Tab::Reports(r) => (icon::CHART_BAR, "Reports".to_string(), false, self.conn_name(&r.conn)),
             Tab::Diagram(g) => (icon::GRAPH, g.schema.clone(), false, self.conn_name(&g.conn)),
             Tab::Compare(c) => (icon::GIT_DIFF, "Compare".to_string(), false, format!("{} · {}", self.conn_name(&c.src_conn), c.src_schema)),
+            Tab::Notebook(n) => (
+                icon::NOTEBOOK,
+                n.title(),
+                n.is_dirty(),
+                n.conn.as_deref().map(|c| self.conn_name(c)).unwrap_or_else(|| "no connection".into()),
+            ),
         };
         let style = self.ctx.global_style();
         let p = theme::pal(style.visuals.dark_mode);
@@ -400,6 +409,7 @@ impl TabViewer for State {
             Tab::Reports(r) => r.ui(ui, self),
             Tab::Diagram(g) => g.ui(ui, self),
             Tab::Compare(c) => c.ui(ui, self),
+            Tab::Notebook(n) => n.ui(ui, self),
         }
     }
 
@@ -411,6 +421,16 @@ impl TabViewer for State {
                 title: "Close worksheet?".into(),
                 text: format!("\"{}\" has unsaved changes. They are lost when you close it.", w.title),
                 buttons: vec![("Close without saving".into(), Action::CloseTab(w.id), true)],
+            });
+            return OnCloseResponse::Ignore;
+        }
+        if let Tab::Notebook(n) = tab
+            && n.is_dirty()
+        {
+            self.confirm = Some(Confirm {
+                title: "Close notebook?".into(),
+                text: format!("\"{}\" has unsaved changes. They are lost when you close it.", n.title()),
+                buttons: vec![("Close without saving".into(), Action::CloseTab(n.id), true)],
             });
             return OnCloseResponse::Ignore;
         }
@@ -634,6 +654,11 @@ impl App {
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
                 }
+                Action::NewNotebook => {
+                    // the shared session: a worksheet's own session goes away with it
+                    let conn = self.active_sheet().and_then(|w| w.conn.as_deref().map(|c| store::base_id(c).to_string()));
+                    self.push_tab(Tab::Notebook(Box::new(crate::notebook::Notebook::new(conn))));
+                }
                 Action::CopyTable { conn, obj } => {
                     self.s.copy = Some(crate::copy::CopyDlg::new(conn, obj));
                 }
@@ -670,7 +695,7 @@ impl App {
                 }
                 Action::OpenFile => {
                     self.s.file_task = Some(Task::spawn(&self.s.ctx, || {
-                        Ok(rfd::FileDialog::new().add_filter("SQL", &["sql", "pks", "pkb", "pls", "txt"]).pick_file())
+                        Ok(rfd::FileDialog::new().add_filter("SQL and notebooks", &["sql", "pks", "pkb", "pls", "txt", "sqlnb"]).pick_file())
                     }));
                 }
             }
@@ -777,6 +802,9 @@ impl App {
                 if ui.button("New worksheet\tCtrl+N").clicked() {
                     let conn = self.active_sheet().and_then(|w| w.conn.clone());
                     self.s.actions.push(Action::NewSheet { conn, text: String::new(), path: None });
+                }
+                if ui.button("New notebook").clicked() {
+                    self.s.actions.push(Action::NewNotebook);
                 }
                 if ui.button("Open SQL file…\tCtrl+O").clicked() {
                     self.s.actions.push(Action::OpenFile);
@@ -966,6 +994,7 @@ impl App {
             Tab::Reports(r) => (Some(r.conn.clone()), "Reports".to_string()),
             Tab::Diagram(g) => (Some(g.conn.clone()), format!("ER diagram of {}", g.schema)),
             Tab::Compare(c) => (Some(c.src_conn.clone()), "Schema compare".to_string()),
+            Tab::Notebook(n) => (n.conn.clone(), n.path.as_ref().map_or("Notebook (not saved)".into(), |p| p.display().to_string())),
         }) else {
             return;
         };
@@ -1029,6 +1058,13 @@ impl App {
         if let Some(r) = self.s.file_task.as_mut().and_then(|t| t.poll()) {
             self.s.file_task = None;
             if let Ok(Some(path)) = r {
+                if path.extension().is_some_and(|e| e == "sqlnb") {
+                    match crate::notebook::Notebook::open(path, &self.s) {
+                        Ok(nb) => self.push_tab(Tab::Notebook(Box::new(nb))),
+                        Err(e) => self.s.toast(e, ToastKind::Error),
+                    }
+                    return;
+                }
                 match std::fs::read_to_string(&path) {
                     Ok(text) => {
                         let conn = self.active_sheet().and_then(|w| w.conn.clone());

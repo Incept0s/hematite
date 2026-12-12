@@ -52,7 +52,7 @@ support is an MCP server only, with no API key inside Hematite.
 ## 7. Reports, charts, notebooks
 - [x] Data dictionary reports and saved user reports
 - [x] Charts from result grids (bar, line, pie)
-- [ ] SQL notebooks: Markdown and SQL cells, results saved with the file
+- [x] SQL notebooks: Markdown and SQL cells, results saved with the file
 
 ## 8. Integrations
 - [ ] utPLSQL test runner with a results tree

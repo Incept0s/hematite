@@ -10,6 +10,7 @@ mod export;
 mod grid;
 mod import;
 mod mcp;
+mod notebook;
 mod objview;
 mod reports;
 mod sql;
