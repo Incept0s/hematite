@@ -626,8 +626,10 @@ fn data_pump_plsql(dp: &DataPump) -> (String, Vec<(String, Option<String>)>) {
         ("schema_expr".to_string(), Some(format!("IN ({})", sql::literal(&dp.schema.trim().to_uppercase())))),
     ];
     let mut plsql = format!(
-        "DECLARE\n  h NUMBER;\nBEGIN\n  h := DBMS_DATAPUMP.OPEN('{}', 'SCHEMA');\n  DBMS_DATAPUMP.ADD_FILE(h, :dumpfile, :dir);\n  DBMS_DATAPUMP.ADD_FILE(h, :logfile, :dir, filetype => DBMS_DATAPUMP.KU$_FILE_TYPE_LOG_FILE);\n  DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', :schema_expr);\n",
-        if dp.export { "EXPORT" } else { "IMPORT" }
+        "DECLARE\n  h NUMBER;\nBEGIN\n  h := DBMS_DATAPUMP.OPEN('{}', 'SCHEMA');\n  DBMS_DATAPUMP.ADD_FILE(h, :dumpfile, :dir{});\n  DBMS_DATAPUMP.ADD_FILE(h, :logfile, :dir, filetype => DBMS_DATAPUMP.KU$_FILE_TYPE_LOG_FILE, reusefile => 1);\n  DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', :schema_expr);\n",
+        if dp.export { "EXPORT" } else { "IMPORT" },
+        // a second export to the same file replaces it
+        if dp.export { ", reusefile => 1" } else { "" }
     );
     if !dp.export && !dp.remap_to.trim().is_empty() {
         plsql.push_str("  DBMS_DATAPUMP.METADATA_REMAP(h, 'REMAP_SCHEMA', :remap_from, :remap_to);\n");
