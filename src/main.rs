@@ -17,6 +17,7 @@ mod sql;
 mod store;
 mod theme;
 mod tree;
+mod utplsql;
 mod worksheet;
 
 use std::os::unix::process::CommandExt;

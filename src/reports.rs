@@ -27,6 +27,7 @@ enum Act {
     MonitorReport,
     Awr,
     DataPump,
+    ApexExport,
 }
 
 struct Builtin {
@@ -136,6 +137,11 @@ static BUILTIN: &[Builtin] = &[
         Act::DataPump,
     ),
     r(DBA, "Directories", Some("SELECT directory_name, directory_path FROM all_directories ORDER BY 1"), None, None),
+    with(
+        r(DBA, "APEX applications", Some("SELECT application_id, application_name, alias, owner, pages, last_updated_on FROM apex_applications ORDER BY application_id"), None, None),
+        Pack::None,
+        Act::ApexExport,
+    ),
     r(
         PERF,
         "Top SQL",
@@ -579,6 +585,42 @@ impl ReportsView {
                     self.dp = Some(DataPump { export: true, dir: "DATA_PUMP_DIR".into(), file: format!("{}.dmp", schema.to_lowercase()), schema, remap_to: String::new() });
                 }
             }
+            Act::ApexExport => {
+                let app = row.and_then(|r| col(&g.table, "APPLICATION_ID").map(|c| g.table.text(r, c).to_string()));
+                if ui.add_enabled(app.is_some(), egui::Button::new(format!("{}  Export…", icon::EXPORT))).on_hover_text("Select an application row first").clicked()
+                    && let Some(app) = app
+                    && let Some(s) = st.meta(&self.conn)
+                {
+                    let files = s.run(&ctx, move |db| {
+                        let t = db.query("SELECT name, contents FROM TABLE(apex_export.get_application(p_application_id => :1))", &[&app])?;
+                        Ok((0..t.rows.len()).map(|r| (t.text(r, 0).to_string(), t.text(r, 1).to_string())).collect::<Vec<_>>())
+                    });
+                    // the export runs on the session; the folder is chosen meanwhile
+                    self.note = Some(Task::spawn(&ctx, move || {
+                        let Some(dir) = rfd::FileDialog::new().pick_folder() else { return Ok("Export cancelled.".into()) };
+                        let mut files = files;
+                        let list = loop {
+                            if let Some(r) = files.poll() {
+                                break r?;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        };
+                        for (name, text) in &list {
+                            // names can hold sub folders (split exports); never above the chosen folder
+                            let rel = std::path::Path::new(name);
+                            if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                                return Err(DbError::new(format!("Unexpected file name in the export: {name}")));
+                            }
+                            let path = dir.join(rel);
+                            if let Some(parent) = path.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| DbError::new(e.to_string()))?;
+                            }
+                            std::fs::write(&path, text).map_err(|e| DbError::new(format!("{}: {e}", path.display())))?;
+                        }
+                        Ok(format!("Exported {} file(s) to {}", list.len(), dir.display()))
+                    }));
+                }
+            }
             Act::None => {}
         }
     }
@@ -678,8 +720,8 @@ mod tests {
                 }
             }
         }
-        // pg_stat_statements is an extension the test server does not load
-        failed.retain(|f| !f.contains("pg_stat_statements"));
+        // pg_stat_statements and APEX are not installed on the test servers
+        failed.retain(|f| !f.contains("pg_stat_statements") && !f.contains("APEX"));
         assert!(failed.is_empty(), "{failed:#?}");
     }
 

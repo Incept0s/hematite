@@ -55,10 +55,10 @@ support is an MCP server only, with no API key inside Hematite.
 - [x] SQL notebooks: Markdown and SQL cells, results saved with the file
 
 ## 8. Integrations
-- [ ] utPLSQL test runner with a results tree
+- [x] utPLSQL test runner (documentation report, failures marked)
 - [ ] Git: status, diff and commit for the worksheet folder
 - [ ] SQLcl console tab (Liquibase `lb`, Data Pump CLI), when SQLcl is installed
-- [ ] APEX: application list and export
+- [x] APEX: application list and export (not tested: no APEX in the test database)
 - [x] MCP server: `hematite mcp` (list connections and schemas, describe,
       read-only query) for Claude Code, Claude Desktop and Copilot
 

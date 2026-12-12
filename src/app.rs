@@ -64,6 +64,8 @@ pub enum Action {
     OpenCompare { conn: String, schema: String },
     CopyTable { conn: String, obj: ObjRef },
     NewNotebook,
+    /// utPLSQL for `schema.package` or a whole schema.
+    RunTests { conn: String, target: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -124,6 +126,7 @@ pub struct State {
     import: Option<crate::import::ImportDlg>,
     ddl: Option<crate::ddl::DdlDlg>,
     copy: Option<crate::copy::CopyDlg>,
+    tests: Option<crate::utplsql::TestDlg>,
 }
 
 pub fn next_id() -> u64 {
@@ -507,6 +510,7 @@ impl App {
             import: None,
             ddl: None,
             copy: None,
+            tests: None,
             tree_filter: String::new(),
         };
         let win_buttons = theme::window_buttons();
@@ -653,6 +657,9 @@ impl App {
                         }
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::RunTests { conn, target } => {
+                    self.s.tests = Some(crate::utplsql::TestDlg::new(conn, target, &mut self.s));
                 }
                 Action::NewNotebook => {
                     // the shared session: a worksheet's own session goes away with it
@@ -1047,6 +1054,11 @@ impl App {
             && dlg.ui(ctx, &mut self.s)
         {
             self.s.copy = Some(dlg);
+        }
+        if let Some(mut dlg) = self.s.tests.take()
+            && dlg.ui(ctx, &mut self.s)
+        {
+            self.s.tests = Some(dlg);
         }
         self.password_ui(ctx);
         self.confirm_ui(ctx);

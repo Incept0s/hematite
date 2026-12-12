@@ -409,6 +409,10 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
                 st.actions.push(Action::NewObject { conn: conn.to_string(), schema: schema.to_string(), kind, table: None });
                 ui.close();
             }
+            if d == Dialect::Oracle && kind == ObjKind::Package && ui.button(format!("{}  Run all tests in schema (utPLSQL)", icon::FLASK)).clicked() {
+                st.actions.push(Action::RunTests { conn: conn.to_string(), target: schema.to_string() });
+                ui.close();
+            }
             if kind == ObjKind::Table && ui.button(format!("{}  Compare schema…", icon::GIT_DIFF)).clicked() {
                 st.actions.push(Action::OpenCompare { conn: conn.to_string(), schema: schema.to_string() });
                 ui.close();
@@ -489,6 +493,9 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
         }
         if ui.button(format!("{}  Copy qualified name", icon::COPY)).clicked() {
             ui.ctx().copy_text(q.clone());
+        }
+        if d == Dialect::Oracle && kind == ObjKind::Package && ui.button(format!("{}  Run tests (utPLSQL)", icon::FLASK)).clicked() {
+            st.actions.push(Action::RunTests { conn: conn.to_string(), target: format!("{schema}.{name}") });
         }
         if d == Dialect::Oracle && kind.is_code(d) && ui.button(format!("{}  Compile", icon::GEAR)).clicked() {
             let what = if kind == ObjKind::Package { "PACKAGE".to_string() } else { kind.oracle().to_string() };
