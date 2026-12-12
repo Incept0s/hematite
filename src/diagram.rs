@@ -81,8 +81,8 @@ impl Entity {
     }
 }
 
-/// Entities and (child, parent) edges from the two catalog queries.
-fn model(cols: &Table, keys: &Table) -> (Vec<Entity>, Vec<(usize, usize)>) {
+/// Entities and (child, parent, child column row) edges from the two catalog queries.
+fn model(cols: &Table, keys: &Table) -> (Vec<Entity>, Vec<(usize, usize, usize)>) {
     let mut ents: Vec<Entity> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for r in 0..cols.rows.len() {
@@ -106,9 +106,10 @@ fn model(cols: &Table, keys: &Table) -> (Vec<Entity>, Vec<(usize, usize)>) {
         }
         if k == "R"
             && let Some(&j) = index.get(parent)
-            && !edges.contains(&(i, j))
+            && !edges.iter().any(|e: &(usize, usize, usize)| e.0 == i && e.1 == j)
         {
-            edges.push((i, j));
+            let row = ents[i].cols.iter().position(|x| x.name == c).unwrap_or(0);
+            edges.push((i, j, row));
         }
     }
     layout(&mut ents, &edges);
@@ -117,10 +118,10 @@ fn model(cols: &Table, keys: &Table) -> (Vec<Entity>, Vec<(usize, usize)>) {
 
 /// Columns by foreign-key distance from the most connected table of each
 /// group; unconnected tables go in a grid after them.
-fn layout(ents: &mut [Entity], edges: &[(usize, usize)]) {
+fn layout(ents: &mut [Entity], edges: &[(usize, usize, usize)]) {
     let n = ents.len();
     let mut adj = vec![Vec::new(); n];
-    for &(a, b) in edges {
+    for &(a, b, _) in edges {
         if a != b {
             adj[a].push(b);
             adj[b].push(a);
@@ -171,16 +172,22 @@ fn layout(ents: &mut [Entity], edges: &[(usize, usize)]) {
     }
 }
 
-/// End points on facing sides of two boxes.
-fn link(a: Rect, b: Rect) -> (Pos2, Pos2) {
+/// Y of a column row inside a box (rows past the visible ones use the last).
+fn row_y(r: Rect, row: usize) -> f32 {
+    r.top() + HEAD + LINE * (row.min(MAX_COLS - 1) as f32 + 0.5) + 3.0
+}
+
+/// End points of a foreign key: from the child's column to the parent's key
+/// row, on the sides that face each other (around the box when they overlap).
+fn link(child: &Entity, row: usize, parent: &Entity) -> (Pos2, Pos2) {
+    let (a, b) = (child.rect(), parent.rect());
+    let (ya, yb) = (row_y(a, row), row_y(b, parent.cols.iter().position(|c| c.pk).unwrap_or(0)));
     if b.left() > a.right() {
-        (pos2(a.right(), a.center().y), pos2(b.left(), b.center().y))
+        (pos2(a.right(), ya), pos2(b.left(), yb))
     } else if a.left() > b.right() {
-        (pos2(a.left(), a.center().y), pos2(b.right(), b.center().y))
-    } else if b.top() > a.bottom() {
-        (pos2(a.center().x, a.bottom()), pos2(b.center().x, b.top()))
+        (pos2(a.left(), ya), pos2(b.right(), yb))
     } else {
-        (pos2(a.center().x, a.top()), pos2(b.center().x, b.bottom()))
+        (pos2(a.right(), ya), pos2(b.right(), yb))
     }
 }
 
@@ -190,7 +197,7 @@ pub struct DiagramView {
     pub schema: String,
     load: Option<Task<(Table, Table)>>,
     ents: Vec<Entity>,
-    edges: Vec<(usize, usize)>,
+    edges: Vec<(usize, usize, usize)>,
     error: Option<String>,
     offset: Vec2,
     zoom: f32,
@@ -198,6 +205,8 @@ pub struct DiagramView {
     find: String,
     save: Option<Task<Option<std::path::PathBuf>>>,
     requested: bool,
+    /// Load as soon as the connection is up.
+    waiting: bool,
 }
 
 impl DiagramView {
@@ -216,6 +225,7 @@ impl DiagramView {
             find: String::new(),
             save: None,
             requested: false,
+            waiting: false,
         }
     }
 
@@ -223,18 +233,24 @@ impl DiagramView {
         let d = st.dialect(&self.conn);
         let ctx = st.ctx.clone();
         let schema = self.schema.clone();
+        // one connect attempt, then wait; retrying every frame would hammer a server that refused the login
+        self.requested = true;
         match st.meta(&self.conn) {
             Some(s) => {
-                self.requested = true;
+                self.waiting = false;
                 self.load = Some(s.run(&ctx, move |db| Ok((db.query(cols_sql(d), &[&schema])?, db.query(keys_sql(d), &[&schema])?))));
             }
-            None => st.connect(&self.conn),
+            None => {
+                self.waiting = true;
+                st.connect(&self.conn);
+            }
         }
     }
 
     fn fit(&mut self, view: Rect) {
         let Some(bounds) = self.ents.iter().map(Entity::rect).reduce(|a, b| a.union(b)) else { return };
-        self.zoom = ((view.width() - 48.0) / bounds.width()).min((view.height() - 48.0) / bounds.height()).clamp(0.2, 1.5);
+        // never larger than life: a small schema stays at 100 %
+        self.zoom = ((view.width() - 48.0) / bounds.width()).min((view.height() - 48.0) / bounds.height()).clamp(0.2, 1.0);
         self.offset = vec2(24.0, 24.0) - bounds.min.to_vec2() * self.zoom;
     }
 
@@ -248,8 +264,8 @@ impl DiagramView {
             bounds.width(),
             bounds.height()
         );
-        for &(a, b) in &self.edges {
-            let (p, q) = link(self.ents[a].rect(), self.ents[b].rect());
+        for &(a, b, row) in &self.edges {
+            let (p, q) = link(&self.ents[a], row, &self.ents[b]);
             s.push_str(&format!("<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#8a8f98\" stroke-width=\"1.5\"/>\n", p.x, p.y, q.x, q.y));
             s.push_str(&format!("<circle cx=\"{}\" cy=\"{}\" r=\"3.5\" fill=\"#8a8f98\"/>\n", q.x, q.y));
         }
@@ -270,7 +286,7 @@ impl DiagramView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, st: &mut State) {
-        if !self.requested {
+        if !self.requested || (self.waiting && st.meta(&self.conn).is_some()) {
             self.reload(st);
         }
         if let Some(r) = self.load.as_mut().and_then(|t| t.poll()) {
@@ -371,8 +387,8 @@ impl DiagramView {
         let (z, o) = (self.zoom, self.offset);
         let line = theme::line(ui);
         let edge_color = ui.visuals().weak_text_color();
-        for &(a, b) in &self.edges {
-            let (p1, p2) = link(self.ents[a].rect(), self.ents[b].rect());
+        for &(a, b, row) in &self.edges {
+            let (p1, p2) = link(&self.ents[a], row, &self.ents[b]);
             let (s1, s2) = (to_screen(p1, z, o), to_screen(p2, z, o));
             let bend = vec2((s2.x - s1.x).abs().max(40.0 * z) * 0.5 * (s2.x - s1.x).signum(), 0.0);
             let curve = egui::epaint::CubicBezierShape::from_points_stroke([s1, s1 + bend, s2 - bend, s2], false, Color32::TRANSPARENT, Stroke::new(1.4, edge_color));
@@ -431,7 +447,7 @@ mod tests {
         let cols = t(&[&["DEPT", "DEPTNO", "NUMBER"], &["EMP", "EMPNO", "NUMBER"], &["EMP", "DEPTNO", "NUMBER"], &["LOG", "MSG", "VARCHAR2"]]);
         let keys = t(&[&["DEPT", "DEPTNO", "P", ""], &["EMP", "EMPNO", "P", ""], &["EMP", "DEPTNO", "R", "DEPT"]]);
         let (ents, edges) = model(&cols, &keys);
-        assert_eq!(edges, [(1, 0)]);
+        assert_eq!(edges, [(1, 0, 1)]);
         assert!(ents[1].cols[1].fk && ents[1].cols[0].pk);
         // related tables sit next to each other, the lonely one after them
         assert!(ents[0].pos.x != ents[1].pos.x);

@@ -1,12 +1,15 @@
 mod app;
 mod chart;
+mod console;
 mod copy;
 mod db;
+mod debugger;
 mod ddl;
 mod diagram;
 mod diff;
 mod editor;
 mod export;
+mod git;
 mod grid;
 mod import;
 mod mcp;

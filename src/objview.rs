@@ -551,6 +551,7 @@ impl ObjectView {
         let p = theme::of(ui);
         let d = self.d;
         let mut compile = false;
+        let debug = (d == Dialect::Oracle).then(|| crate::app::Action::Debug { conn: self.conn.clone(), obj: self.obj.clone() });
         let Some(c) = self.code.get_mut(i) else { return };
         ui.horizontal(|ui| {
             let label = if d == Dialect::Oracle { "Compile" } else { "Run" };
@@ -559,6 +560,11 @@ impl ObjectView {
                 .clicked()
             {
                 compile = true;
+            }
+            if let Some(a) = debug
+                && ui.button(format!("{}  Debug", icon::BUG)).on_hover_text("Open the debugger for this unit").clicked()
+            {
+                st.actions.push(a);
             }
             if c.load.is_some() || c.compile.is_some() {
                 ui.spinner();

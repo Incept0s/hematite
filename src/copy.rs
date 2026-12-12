@@ -85,7 +85,8 @@ fn convert(v: Cell, src_ty: &str, to: Dialect) -> Cell {
 }
 
 enum Step {
-    Connecting(Task<Session>, Task<Session>),
+    /// Both connections; each result is kept until the other one is there.
+    Connecting(Task<Session>, Task<Session>, Option<crate::db::R<Session>>, Option<crate::db::R<Session>>),
     /// Source columns and the first page.
     Start(Task<(Vec<Col>, Outcome)>),
     Insert(Task<usize>, bool, u64),
@@ -168,8 +169,17 @@ impl CopyDlg {
     fn poll(&mut self, st: &mut State) {
         let ctx = st.ctx.clone();
         match self.step.as_mut() {
-            Some(Step::Connecting(a, b)) => {
-                let (Some(ra), Some(rb)) = (a.poll(), b.poll()) else { return };
+            Some(Step::Connecting(a, b, ra, rb)) => {
+                if ra.is_none() {
+                    *ra = a.poll();
+                }
+                if rb.is_none() {
+                    *rb = b.poll();
+                }
+                if ra.is_none() || rb.is_none() {
+                    return;
+                }
+                let (ra, rb) = (ra.take().unwrap(), rb.take().unwrap());
                 match (ra, rb) {
                     (Ok(sa), Ok(sb)) => {
                         if self.tgt_schema.trim().is_empty() {
@@ -332,7 +342,7 @@ impl CopyDlg {
                 (Some(a), Some(b)) if st.main(&self.src_conn).is_some() && st.main(&self.tgt_conn).is_some() => {
                     self.error = None;
                     self.done = 0;
-                    self.step = Some(Step::Connecting(Session::connect(a, ctx.clone()), Session::connect(b, ctx.clone())));
+                    self.step = Some(Step::Connecting(Session::connect(a, ctx.clone()), Session::connect(b, ctx.clone()), None, None));
                 }
                 _ => {
                     st.connect(&self.src_conn);
@@ -367,10 +377,14 @@ mod tests {
             ..Default::default()
         };
         let mut src = crate::db::connect(&p(Dialect::MySql, 3307, "demo", "demo", "demo")).unwrap().db;
-        let obj = ObjRef { kind: ObjKind::Table, schema: "demo".into(), name: "hematite_t".into() };
+        // its own source table: other live tests rebuild hematite_t in parallel
+        let _ = src.exec("DROP TABLE IF EXISTS hematite_copy_src", &[], 1);
+        src.exec("CREATE TABLE hematite_copy_src (id INT PRIMARY KEY, name VARCHAR(30), d DATETIME, b VARBINARY(4), j JSON, f DOUBLE)", &[], 1).unwrap();
+        src.exec("INSERT INTO hematite_copy_src VALUES (1, 'a', '2026-01-02 03:04:05', x'CAFE', '{\"n\": 1}', 0.5), (2, 'O''Neil', NULL, NULL, NULL, 2)", &[], 1).unwrap();
+        let obj = ObjRef { kind: ObjKind::Table, schema: "demo".into(), name: "hematite_copy_src".into() };
         let info = src.info(&obj, InfoTab::Columns).unwrap();
         let cols: Vec<Col> = (0..info.rows.len()).map(|r| Col { name: info.text(r, 0).into(), ty: info.text(r, 1).into(), numeric: false }).collect();
-        let Outcome::Rows { table, .. } = src.exec("SELECT * FROM demo.hematite_t", &[], 100_000).unwrap() else { panic!() };
+        let Outcome::Rows { table, .. } = src.exec("SELECT * FROM demo.hematite_copy_src", &[], 100_000).unwrap() else { panic!() };
         for (d, params, schema) in [
             (Dialect::Oracle, p(Dialect::Oracle, 1521, "FREEPDB1", "scott", "tiger"), "SCOTT"),
             (Dialect::Postgres, p(Dialect::Postgres, 5433, "admin", "admin", "admin"), "public"),

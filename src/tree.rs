@@ -303,6 +303,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
                 if ui.button(format!("{}  Reports", icon::CHART_BAR)).clicked() {
                     st.actions.push(Action::OpenReports(id.clone()));
                 }
+                if st.dialect(&id) == Dialect::Oracle && ui.button(format!("{}  SQLcl console", icon::TERMINAL_WINDOW)).clicked() {
+                    st.actions.push(Action::OpenConsole(id.clone()));
+                }
                 if ui.button(format!("{}  Disconnect", icon::PLUG)).clicked() {
                     st.actions.push(Action::Disconnect(id.clone()));
                 }
@@ -493,6 +496,12 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
         }
         if ui.button(format!("{}  Copy qualified name", icon::COPY)).clicked() {
             ui.ctx().copy_text(q.clone());
+        }
+        if d == Dialect::Oracle
+            && matches!(kind, ObjKind::Procedure | ObjKind::Function | ObjKind::Package | ObjKind::Trigger)
+            && ui.button(format!("{}  Debug…", icon::BUG)).clicked()
+        {
+            st.actions.push(Action::Debug { conn: conn.to_string(), obj: obj.clone() });
         }
         if d == Dialect::Oracle && kind == ObjKind::Package && ui.button(format!("{}  Run tests (utPLSQL)", icon::FLASK)).clicked() {
             st.actions.push(Action::RunTests { conn: conn.to_string(), target: format!("{schema}.{name}") });

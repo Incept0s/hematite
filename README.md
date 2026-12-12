@@ -1,267 +1,334 @@
-<p align="center"><img src="assets/hematite-128.png" width="96" height="96" alt=""></p>
+<div align="center">
 
-# Hematite
+<img src="docs/assets/social-preview.png" width="860" alt="Hematite: SQL workbench for Oracle, PostgreSQL and MySQL">
 
-A desktop SQL workbench for Oracle, PostgreSQL and MySQL, written in Rust with
-[egui](https://github.com/emilk/egui). It covers the daily SQL Developer
-workflow in one native binary: several connections at once, query tabs, result
-grids, script output, DBMS_OUTPUT, explain plans, an object browser with a
-table data editor, and PL/SQL editing with compile errors. No Java needed.
+### Your databases, one native window.
 
-![Hematite in dark mode: a worksheet with a query, its result grid below, the schema tree on the left](docs/screenshot-dark.png)
+Worksheets, result grids, explain plans, a PL/SQL debugger, ER diagrams and schema compare<br>
+for Oracle, PostgreSQL and MySQL. Written in Rust, no Java needed.
 
-Hematite runs on Linux (X11 and Wayland) and macOS (Apple Silicon). Oracle
-is the main target; PostgreSQL and MySQL support is a step behind (see
-[Limitations](#limitations) and the [roadmap](docs/ROADMAP.md)).
+[![CI](https://github.com/Incept0s/hematite/actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-b7410e.svg)](LICENSE)
+![Linux · macOS](https://img.shields.io/badge/Linux%20·%20macOS-Apple%20Silicon-4d4d4d.svg)
 
-## Features
+[Install](#install) ·
+[Tour](#a-quick-tour) ·
+[Shortcuts](#keyboard-shortcuts) ·
+[AI tools](#ai-tools-mcp) ·
+[Help](#troubleshooting)
 
-**Connections**
-- Oracle: service name, SID, TNS alias, EZConnect or a full descriptor,
-  SYSDBA/SYSOPER, wallets (including Autonomous Database cloud wallet zips),
-  and OS or Kerberos login through `sqlnet.ora`.
-- PostgreSQL: separate fields or a `postgresql://` URI.
-- MySQL and MariaDB: separate fields or a `mysql://` URL.
-- PostgreSQL and MySQL connections can be encrypted (TLS), with or without
-  checking the server certificate.
-- Test a connection before saving it, give it a colour tag, or import your
-  connections from SQL Developer (File → Import from SQL Developer).
-- Passwords are stored in the desktop keyring (`secret-tool` on Linux, the
-  Keychain on macOS) and are never written to disk.
-- Several connections can be open at once, and each worksheet picks its own.
-  Every connection has a second session for browsing, so a long query does not
-  block the schema tree.
+</div>
 
-**Worksheets**
-- Tabs that can be dragged and split side by side.
-- Syntax colouring, line numbers, auto-indent and block indent, comment toggle,
-  case cycling, find and replace.
-- Completion of keywords, tables and columns, with table aliases resolved.
-- Bind variables (`:name`) are prompted for when you run.
-- SQL formatting, and opening and saving `.sql` files.
-- Open worksheets come back on the next start.
+<table>
+  <tr>
+    <td><img src="docs/screenshots/chart.png" alt="A worksheet with a query and its result as a bar chart"></td>
+    <td><img src="docs/screenshots/diagram.png" alt="ER diagram of a schema: tables, columns and a foreign key line"></td>
+    <td><img src="docs/screenshots/debugger.png" alt="PL/SQL debugger stopped at a breakpoint, with a watched variable and the call stack"></td>
+  </tr>
+</table>
 
-**Running SQL**
-- Ctrl+Enter runs the statement at the cursor or the selection.
-- F5 runs the whole script. Statements are split the way SQL Developer does it
-  (`;`, `/` lines, blank lines, PL/SQL blocks).
-- SQL*Plus commands: `SET SERVEROUTPUT`, `PROMPT`, `DESC`, `EXEC`.
-- Cancel stops the running statement on the server.
-- Explain plan (F10) shows an indented tree with cost, rows and predicates.
-
-**Results and output**
-- Result grids fetch more rows as you scroll; Fetch all gets the rest.
-- Sort, filter, and select cells, rows or blocks.
-- Copy as TSV, INSERT statements or JSON. A value viewer formats JSON.
-- Export to CSV, TSV, JSON, INSERT, Markdown or HTML.
-- Script output reads like SQL Developer's, with error line and column and
-  PL/SQL compile errors.
-- DBMS_OUTPUT and PostgreSQL `RAISE NOTICE` messages get their own pane.
-
-**Transactions**
-- Oracle uses manual commit by default; auto-commit is one toggle away.
-- The status bar shows when changes are not committed yet.
-- Hematite asks before it disconnects or quits with open changes.
-
-**Object browser and viewer**
-- Browse tables, views, materialized views, indexes, sequences, synonyms,
-  procedures, functions, packages, triggers, types, database links, and other
-  users' schemas. Invalid objects are marked.
-- Right-click to open, query, copy the name, compile, or drop (with a
-  confirmation).
-- The object viewer has tabs for Data, Columns, Constraints, Indexes, Triggers,
-  Grants, Dependencies, Details and the generated DDL.
-- In the Data tab you can filter (WHERE, ORDER BY) and add, edit or delete
-  rows. Changes are saved by ROWID (Oracle), ctid (PostgreSQL) or the
-  primary key (MySQL).
-- PL/SQL source (including package spec and body) is editable, with compile
-  and clickable errors. PostgreSQL functions and MySQL routines and triggers
-  are editable too.
-
-**Also**
-- Searchable SQL history (F8); double-click an entry to reuse it.
-- Light and dark themes that follow the system, and the system UI font.
-
-![Hematite in light mode: the EMP table open in the object viewer, showing its rows](docs/screenshot-light.png)
+<sub>Screenshots show sample data (the classic EMP/DEPT tables) in local test databases.</sub>
 
 ## Install
 
-### macOS
+### macOS (Apple Silicon)
 
-Download `Hematite-…-macos-arm64.dmg` from the
-[Releases](../../releases) page, open it and drag Hematite to Applications.
-The app is not notarized by Apple, so the first start is blocked: open System
-Settings → Privacy & Security and click **Open Anyway** (or run
-`xattr -dr com.apple.quarantine /Applications/Hematite.app`).
+Download `Hematite-…-macos-arm64.dmg` from the [latest release](../../releases/latest),
+open it and drag Hematite to Applications. The app is not notarized by Apple,
+so the first start is blocked: open **System Settings → Privacy & Security**
+and click **Open Anyway**, or run:
 
-For Oracle, Hematite downloads Instant Client for macOS on the first Oracle
-connection, or uses one in `~/Downloads/instantclient_*` or `/opt/oracle`.
-Settings and data live in `~/Library/Application Support/Hematite`.
+```bash
+xattr -dr com.apple.quarantine /Applications/Hematite.app
+```
 
-To build it yourself: `scripts/macos-bundle.sh` (needs Rust and Xcode's
-command line tools) writes `target/macos/Hematite-…-macos-arm64.dmg`.
+### Linux (x86_64, X11 or Wayland)
 
-### Linux requirements
+Download `hematite-…-linux-x86_64.tar.gz` from the [latest release](../../releases/latest), then:
 
-- Linux on x86_64.
-- [Rust](https://rustup.rs) 1.95 or newer, to build.
-- For Oracle: `libaio`. Oracle Instant Client itself is downloaded for you
-  (see below).
-  - Fedora: `sudo dnf install libaio`
-  - Debian and Ubuntu: `sudo apt install libaio1t64` (on older releases the
-    package is `libaio1`). On Ubuntu 24.04 and newer, Instant Client also needs
-    this link:
-    `sudo ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1`
-- To save passwords: `secret-tool` and a running keyring (GNOME Keyring, or
-  KWallet with the Secret Service). Fedora has it in `libsecret`;
-  Debian and Ubuntu have it in `libsecret-tools`. Without it, Hematite asks
-  for the password every time you connect.
-
-PostgreSQL and MySQL need nothing extra.
-
-### Build and install (Linux)
-
-A release tarball (`hematite-…-linux-x86_64.tar.gz`) contains a ready
-binary: unpack it and run `./install.sh`. From a clone of the repository,
-the same script builds first:
-
-```sh
+```bash
+tar xzf hematite-*-linux-x86_64.tar.gz
+cd hematite-*-linux-x86_64
 ./install.sh
 ```
 
-This builds a release binary and installs it for your user only, with no root
-needed:
+It installs for your user only (no root): `~/.local/bin/hematite`, the icons
+and a launcher. Make sure `~/.local/bin` is on your `PATH`.
 
-- the program: `~/.local/bin/hematite`
-- the icons: `~/.local/share/icons/hicolor/*/apps/hematite.*`
-- the launcher: `~/.local/share/applications/hematite.desktop`
+<details>
+<summary><b>Build from source</b></summary>
 
-Make sure `~/.local/bin` is on your `PATH`. To try it without installing, run
-`cargo run --release`.
+Needs [Rust](https://rustup.rs) 1.95 or newer.
 
-### Oracle Instant Client
-
-Hematite looks for an existing Instant Client first: `$ORACLE_HOME`,
-`~/.local/opt/instantclient*`, `/opt/oracle`, `/usr/lib/oracle/*/client64`.
-If it finds none, your first Oracle connection offers to download Instant
-Client Basic Light (about 75 MB) from oracle.com into
-`~/.local/share/hematite/`. Hematite then restarts itself with
-`LD_LIBRARY_PATH` pointing there, so no system setup is needed.
-
-### Uninstall
-
-```sh
-rm ~/.local/bin/hematite ~/.local/share/applications/hematite.desktop
-rm ~/.local/share/icons/hicolor/*/apps/hematite.*
-rm -r ~/.config/hematite ~/.local/share/hematite   # your connections, history and the downloaded Instant Client
+```bash
+git clone https://github.com/Incept0s/hematite.git
+cd hematite
+./install.sh                 # Linux: builds, then installs as above
+scripts/macos-bundle.sh      # macOS: writes target/macos/Hematite-…-macos-arm64.dmg
 ```
 
-On macOS, delete Hematite from Applications and the folder
+`cargo run --release` starts it straight from the source tree.
+</details>
+
+<details>
+<summary><b>Oracle and keyring requirements</b></summary>
+
+- **Oracle** needs Oracle Instant Client. If none is installed, the first
+  Oracle connection offers to download Instant Client Basic Light from
+  oracle.com into Hematite's data folder; nothing else to set up. An existing
+  client in `$ORACLE_HOME`, `~/.local/opt/instantclient*`, `/opt/oracle`,
+  `/usr/lib/oracle/*/client64` or (macOS) `~/Downloads/instantclient_*` is used
+  as it is. On Linux, Instant Client needs `libaio` (Fedora: `libaio`;
+  Debian and Ubuntu: `libaio1t64`, and on Ubuntu 24.04+ also
+  `sudo ln -s /usr/lib/x86_64-linux-gnu/libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1`).
+- **PostgreSQL and MySQL** need nothing extra.
+- **Saved passwords** go to the Keychain on macOS and to the desktop keyring
+  through `secret-tool` on Linux (package `libsecret` on Fedora,
+  `libsecret-tools` on Debian and Ubuntu). Without it, Hematite asks for the
+  password on each connect.
+</details>
+
+<details>
+<summary><b>Uninstall</b></summary>
+
+Linux:
+
+```bash
+rm ~/.local/bin/hematite ~/.local/share/applications/hematite.desktop
+rm ~/.local/share/icons/hicolor/*/apps/hematite.*
+rm -r ~/.config/hematite ~/.local/share/hematite   # connections, history, downloaded Instant Client
+```
+
+macOS: delete Hematite from Applications and the folder
 `~/Library/Application Support/Hematite`.
 
-Saved passwords stay in the keyring until you delete them. In GNOME, use
-Passwords and Keys (Seahorse) and look for entries named "Hematite: …".
+Saved passwords stay in the keyring until you remove them (entries named
+"Hematite: …").
+</details>
 
-## Getting started
+## A quick tour
 
-1. Click **+** at the top of the sidebar and choose Oracle or PostgreSQL.
-2. Fill in the connection details, then click **Test** and **Save**.
-3. Double-click the connection to connect. A worksheet opens for it.
-4. Type a query and press **Ctrl+Enter**.
+### Connections
 
-## Keyboard
+Click **+** at the top of the sidebar, pick Oracle, PostgreSQL or MySQL, fill
+in the details, **Test**, **Save**. Double-click a connection to connect; a
+worksheet opens for it.
 
-| Keys | Action |
-| --- | --- |
-| Ctrl+Enter | Run statement or selection |
-| F5, Ctrl+Shift+Enter | Run script |
-| F10, Ctrl+E | Explain plan |
-| F11 / F12 | Commit / roll back |
-| Ctrl+Space | Complete |
-| Ctrl+Shift+F | Format SQL |
-| Ctrl+/ | Comment lines |
-| Ctrl+' | Cycle case |
-| Ctrl+F, Ctrl+H, F3 | Find, replace, find next |
-| Ctrl+N, Ctrl+O, Ctrl+S | New worksheet, open, save (compile in a code tab) |
-| Ctrl+W | Close tab |
-| F8 | History |
-| Ctrl+B | Toggle sidebar |
-| Ctrl+, | Settings |
-| Ctrl+Q | Quit |
+| Database | Ways to connect |
+|----------|-----------------|
+| **Oracle** | Service name or SID, TNS alias, EZConnect or a full descriptor, SYSDBA/SYSOPER, wallets (Autonomous Database cloud wallet zips included), OS or Kerberos login |
+| **PostgreSQL** | Fields or a `postgresql://` URI, TLS with or without certificate check |
+| **MySQL / MariaDB** | Fields or a `mysql://` URL, TLS with or without certificate check |
 
-## Files
+Connections from SQL Developer import in one step (File → Import from SQL
+Developer). Several connections stay open side by side, and each has a second
+session for browsing, so a long query never blocks the schema tree.
 
-| Path | Contents |
-| --- | --- |
+### Worksheets
+
+- Syntax colouring, completion of tables, columns and aliases, formatting,
+  find and replace, comment toggle, bind variable prompts (`:name`, `$1`, `?`).
+- <kbd>Ctrl</kbd>+<kbd>Enter</kbd> runs the statement at the cursor;
+  <kbd>F5</kbd> runs the script with SQL Developer's statement rules
+  (`;`, `/`, blank lines, PL/SQL blocks, MySQL `DELIMITER`) and SQL*Plus
+  commands (`SET SERVEROUTPUT`, `PROMPT`, `DESC`, `EXEC`).
+- **Explain plan** (<kbd>F10</kbd>) and **autotrace** (<kbd>F6</kbd>): the
+  plan with actual rows and times, plus session statistics on Oracle.
+- DBMS_OUTPUT and `RAISE NOTICE` in their own pane; cancel stops the statement
+  on the server.
+- **Own session**: one click gives a worksheet its own connection and its own
+  transaction (an unshared worksheet).
+
+### Results and data
+
+- Grids fetch more rows as you scroll; sort, filter, select cells or rows,
+  copy as TSV, INSERT or JSON, show any result as a **bar, line or pie chart**.
+- **Edit results in place** for single-table queries: change, add or delete
+  rows, then **Save**. Rows are found again by ROWID, ctid or primary key.
+- **Export** to CSV, TSV, Excel, JSON, INSERT, Markdown or HTML.
+- **Import** CSV, TSV, Excel or JSON into a new table (types are guessed) or an
+  existing one (columns matched by name); all rows or none.
+- **Copy a table** with its rows to another connection, also to another kind
+  of database: columns get the nearest type there.
+
+### Schema objects
+
+- A tree of tables, views, indexes, sequences, procedures, functions,
+  packages, triggers, types and more, navigable with the arrow keys.
+- The object viewer shows data, columns, constraints, indexes, triggers,
+  grants, dependencies, details and DDL; PL/SQL, PostgreSQL functions and
+  MySQL routines are editable and compile in place.
+- **New and edit dialogs** for tables, views, indexes and sequences show the
+  SQL before it runs.
+- **ER diagram** of a schema (drag, pan, zoom, export as SVG) and **schema
+  compare** between two schemas, which writes the script that makes the target
+  match.
+
+### Debugging and tests (Oracle)
+
+- **PL/SQL debugger**: breakpoints on line numbers, continue, step over, into
+  and out, watched variables and the call stack. Needs `DEBUG CONNECT SESSION`.
+- **utPLSQL**: run the tests of a package or a whole schema; failures are marked.
+
+### Reports, notebooks and more
+
+- **Reports**: sessions (with "end session"), locks, storage, users, roles,
+  scheduler jobs, parameters, top SQL, data dictionary checks; Oracle extras
+  such as RMAN jobs, Data Pump export and import, APEX application export,
+  and, only if you tick that your site is licensed, AWR, ASH and SQL Monitor.
+  Save your own queries as reports, shown as a table or chart.
+- **SQL notebooks** (`.sqlnb`): Markdown and SQL cells, results kept in the file.
+- **Git** for the folder of your worksheet files: status, diff, commit, pull, push.
+- **SQLcl console** for Oracle (Liquibase `lb`, `ddl` and the rest), when
+  SQLcl is installed.
+
+## Keyboard shortcuts
+
+On macOS, <kbd>Cmd</kbd> takes the place of <kbd>Ctrl</kbd>.
+
+| Shortcut | Action |
+|----------|--------|
+| <kbd>Ctrl</kbd>+<kbd>Enter</kbd> | Run the statement or selection |
+| <kbd>F5</kbd> | Run as script |
+| <kbd>F10</kbd> / <kbd>F6</kbd> | Explain plan / autotrace |
+| <kbd>F11</kbd> / <kbd>F12</kbd> | Commit / roll back |
+| <kbd>Ctrl</kbd>+<kbd>Space</kbd> | Complete |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | Format SQL |
+| <kbd>Ctrl</kbd>+<kbd>/</kbd> | Comment lines |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>H</kbd> | Find / replace |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd> | New worksheet / open / save |
+| <kbd>F8</kbd> | SQL history |
+| <kbd>Ctrl</kbd>+<kbd>B</kbd> | Show or hide the sidebar |
+| <kbd>F5</kbd> <kbd>F10</kbd> <kbd>F11</kbd> <kbd>Shift</kbd>+<kbd>F11</kbd> | In the debugger: continue, step over, into, out |
+
+## AI tools (MCP)
+
+`hematite mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server, so Claude Code, Claude Desktop, GitHub Copilot and other MCP clients can
+look at the connections saved in Hematite: list schemas and objects, describe
+tables, explain and run **read-only** queries.
+
+```bash
+claude mcp add hematite -- hematite mcp          # Claude Code
+```
+
+Claude Desktop (`claude_desktop_config.json`) or VS Code (`.vscode/mcp.json`):
+
+```json
+{ "mcpServers": { "hematite": { "command": "/path/to/hematite", "args": ["mcp"] } } }
+```
+
+It uses connections whose password is saved in the keyring. Queries run in a
+read-only transaction that is rolled back, so even a function with side
+effects cannot change data.
+
+## Privacy and security
+
+- **Passwords are never written to disk.** They live in the Keychain or the
+  desktop keyring; the connection file holds everything else.
+- **Nothing leaves your computer on its own.** Hematite talks only to the
+  databases you connect to, and to oracle.com when you agree to download
+  Instant Client.
+- **Destructive actions ask first**: dropping objects, ending sessions, closing
+  with uncommitted changes. Schema compare scripts leave drops commented out.
+
+Security issues: see [SECURITY.md](SECURITY.md).
+
+## Troubleshooting
+
+<details>
+<summary><b>Oracle: "Oracle Instant Client not loaded"</b></summary>
+
+Let Hematite download Instant Client when it offers, or point `ORACLE_HOME` at
+an existing one. On Linux, install `libaio` (see Install).
+</details>
+
+<details>
+<summary><b>The debugger waits and nothing happens</b></summary>
+
+The user needs `DEBUG CONNECT SESSION` (and `DEBUG ANY PROCEDURE` for other
+schemas' code), and the call must reach the unit. If Hematite was closed while
+paused, the call aborts on its own after 15 minutes.
+</details>
+
+<details>
+<summary><b>Autotrace says it needs SELECT_CATALOG_ROLE</b></summary>
+
+Oracle's autotrace reads `V$MYSTAT`, `V$SESSION` and the plan statistics. Ask
+for `SELECT_CATALOG_ROLE`, or use Explain plan, which needs no extra grant.
+</details>
+
+<details>
+<summary><b>macOS: "Hematite can't be opened"</b></summary>
+
+The build is not notarized. Use **Open Anyway** in System Settings → Privacy &
+Security, or the `xattr` command from Install.
+</details>
+
+<details>
+<summary><b>Reporting a bug</b></summary>
+
+[Open an issue](../../issues/new/choose) with your OS, the database and its
+version, what you did and what happened. Start Hematite from a terminal and
+attach what it prints. Leave out passwords, host names and data you cannot share.
+</details>
+
+## Under the hood
+
+<details>
+<summary><b>How it works</b></summary>
+
+```
+egui window (worksheets, grids, tree, diagrams)
+   │  one thread per database session
+   ├── Oracle      oracle crate (ODPI-C) + Instant Client
+   ├── PostgreSQL  postgres crate, TLS through rustls
+   └── MySQL       mysql crate, TLS through rustls
+hematite mcp       the same drivers over stdin/stdout for AI tools
+```
+
+- Every session runs on its own thread; the window never waits for the
+  database. Result grids page through server-side cursors (MySQL rows stream
+  from a helper thread), so big results stay small in memory.
+- The PL/SQL debugger drives `DBMS_DEBUG` from a second session.
+- The pure-Rust `oracle-rs` driver was tried first and dropped: it lost rows
+  that contained NULLs and decoded ROWID, BINARY_DOUBLE and INTERVAL wrongly.
+</details>
+
+<details>
+<summary><b>Configuration and data</b></summary>
+
+| Path (Linux) | Contents |
+|--------------|----------|
 | `~/.config/hematite/connections.json` | Connections, without passwords |
 | `~/.config/hematite/settings.json` | Settings |
+| `~/.config/hematite/reports.json` | Your saved reports |
 | `~/.local/share/hematite/history.jsonl` | SQL history |
 | `~/.local/share/hematite/worksheets.json` | Open worksheets |
 | `~/.local/share/hematite/instantclient_*` | Downloaded Oracle Instant Client |
 
-Hematite follows `XDG_CONFIG_HOME` and `XDG_DATA_HOME` if they are set. On
-macOS everything is in `~/Library/Application Support/Hematite`.
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` are honoured. On macOS everything is in
+`~/Library/Application Support/Hematite`.
+</details>
 
-## Limitations
+## Project status
 
-- PostgreSQL and MySQL do not prompt for bind variables yet.
-- Kerberos works for Oracle only (PostgreSQL GSSAPI and MySQL Kerberos are
-  not supported).
-- Closing a MySQL result that still has many unread rows takes a moment: the
-  protocol has no cursors, so the rest is read and dropped.
-- The macOS build is made and tested by CI only; Intel Macs are not built.
-- Query results in worksheets are read-only. Rows can be edited only in the
-  object viewer's Data tab.
-- Not there yet: ER diagrams, data import, XLSX export, the PL/SQL debugger,
-  DBA tools and more; see the [roadmap](docs/ROADMAP.md).
-- Worksheets on the same connection share one session.
-- The schema tree cannot be navigated with the keyboard yet.
+**0.1.0, not released yet.** Built and tested against Oracle Database 23ai
+Free, PostgreSQL 18 and MySQL 8.4 on Fedora; the macOS build is made and tested
+by CI and has not run on a real Mac yet. Intel Macs are not built.
 
-## Development
+Known limits: Kerberos works for Oracle only; closing a MySQL result with many
+unread rows reads the rest first; the SQLcl console and APEX export have not
+been tried against a real SQLcl or APEX. The [roadmap](docs/ROADMAP.md) lists
+what is done and what is left.
 
-```sh
-cargo test        # unit tests
-cargo run         # debug build
-```
+## Contributing
 
-The live tests run against real databases and are skipped by default. To run
-them, start these three containers with Podman or Docker:
-
-```sh
-podman run -d --name hematite-ora -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD=sysPass1 \
-  -e APP_USER=scott -e APP_USER_PASSWORD=tiger docker.io/gvenzl/oracle-free:23-slim-faststart
-podman run -d --name hematite-pg -p 127.0.0.1:5433:5432 -e POSTGRES_USER=admin \
-  -e POSTGRES_PASSWORD=admin -e POSTGRES_DB=admin docker.io/library/postgres:18-alpine
-podman run -d --name hematite-my -p 127.0.0.1:3307:3306 -e MYSQL_ROOT_PASSWORD=admin \
-  -e MYSQL_DATABASE=demo -e MYSQL_USER=demo -e MYSQL_PASSWORD=demo docker.io/library/mysql:8.4
-LD_LIBRARY_PATH=~/.local/share/hematite/instantclient_23_26 cargo test -- --include-ignored
-```
-
-Change the `LD_LIBRARY_PATH` to wherever your Instant Client is.
-
-### Code layout
-
-| File | What it does |
-| --- | --- |
-| `src/main.rs` | Startup, window, Instant Client library path |
-| `scripts/macos-bundle.sh` | Builds `Hematite.app` and the `.dmg` on macOS |
-| `src/app.rs` | App state, title bar, menus, dialogs, dock layout |
-| `src/worksheet.rs` | Worksheet tab: run, script, explain, binds, output panes |
-| `src/editor.rs` | SQL editor: highlighting, completion, find/replace |
-| `src/grid.rs` | Result grid, value viewer, export dialog |
-| `src/objview.rs` | Object viewer: data editing, info tabs, DDL, PL/SQL source |
-| `src/tree.rs` | Connection and schema tree |
-| `src/sql.rs` | Tokenizer, statement splitter, SQL helpers |
-| `src/db/` | `Db` trait, session threads, Oracle, PostgreSQL and MySQL drivers |
-| `src/store.rs` | Config files, keyring, SQL Developer import, Instant Client download |
-| `src/export.rs` | CSV, JSON, INSERT, Markdown and HTML writers |
-| `src/theme.rs` | Colours, fonts, shared widgets |
-
-Oracle access uses the [`oracle`](https://crates.io/crates/oracle) crate,
-which wraps ODPI-C and needs Instant Client at runtime. The pure-Rust
-`oracle-rs` driver was tried first and dropped: it lost rows that contained
-NULLs and decoded ROWID, BINARY_DOUBLE and INTERVAL values wrongly.
+Bug reports and patches are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers
+building, the test databases and the code layout.
 
 ## License
 
-[MIT](LICENSE)
+Copyright © 2026 Incept0s. Licensed under the [MIT License](LICENSE).
+Oracle, PostgreSQL and MySQL are trademarks of their owners; Hematite is not
+affiliated with them.

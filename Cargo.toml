@@ -2,7 +2,8 @@
 name = "hematite"
 version = "0.1.0"
 edition = "2024"
-description = "SQL workbench for Oracle and PostgreSQL"
+description = "SQL workbench for Oracle, PostgreSQL and MySQL"
+repository = "https://github.com/Incept0s/hematite"
 license = "MIT"
 rust-version = "1.95"
 

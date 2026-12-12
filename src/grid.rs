@@ -605,7 +605,7 @@ impl Grid {
         let text = &mut self.viewer.as_mut().unwrap().2;
         let mut open = true;
         let mut apply = false;
-        egui::Window::new(format!("Value of {name}"))
+        egui::Window::new(format!("Value of {name}")).collapsible(false)
             .id(self.id.with("viewer"))
             .open(&mut open)
             .pivot(egui::Align2::CENTER_CENTER)

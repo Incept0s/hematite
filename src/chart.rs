@@ -71,7 +71,9 @@ pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind) {
         ChartKind::Pie => pie(ui, t, &series[0].1),
         ChartKind::Bar | ChartKind::Line => {
             let n = series.len() as f64;
+            // horizontal guides only: vertical lines through every label are noise
             Plot::new(id)
+                .show_grid([false, true])
                 .legend(Legend::default())
                 .x_axis_formatter(move |m, _| if m.value.fract() == 0.0 { label_of(m.value) } else { String::new() })
                 .show(ui, |plot| {
@@ -79,7 +81,11 @@ pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind) {
                         let color = PALETTE[i % PALETTE.len()];
                         if kind == ChartKind::Bar {
                             let w = 0.8 / n;
-                            let bars = vals.iter().enumerate().map(|(x, v)| Bar::new(x as f64 - 0.4 + w * (i as f64 + 0.5), *v).width(w * 0.95)).collect();
+                            let bars = vals
+                                .iter()
+                                .enumerate()
+                                .map(|(x, v)| Bar::new(x as f64 - 0.4 + w * (i as f64 + 0.5), *v).width(w * 0.9).fill(color).stroke(egui::Stroke::NONE))
+                                .collect();
                             plot.bar_chart(BarChart::new(name.clone(), bars).color(color));
                         } else {
                             let pts: PlotPoints = vals.iter().enumerate().map(|(x, v)| [x as f64, *v]).collect();

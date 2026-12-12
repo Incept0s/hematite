@@ -66,6 +66,10 @@ pub enum Action {
     NewNotebook,
     /// utPLSQL for `schema.package` or a whole schema.
     RunTests { conn: String, target: String },
+    /// Git for the active worksheet's folder, or a folder to pick.
+    OpenGit,
+    OpenConsole(String),
+    Debug { conn: String, obj: ObjRef },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,6 +131,7 @@ pub struct State {
     ddl: Option<crate::ddl::DdlDlg>,
     copy: Option<crate::copy::CopyDlg>,
     tests: Option<crate::utplsql::TestDlg>,
+    git_pick: Option<Task<Option<PathBuf>>>,
 }
 
 pub fn next_id() -> u64 {
@@ -350,6 +355,9 @@ pub enum Tab {
     Diagram(Box<crate::diagram::DiagramView>),
     Compare(Box<crate::diff::CompareView>),
     Notebook(Box<crate::notebook::Notebook>),
+    Git(Box<crate::git::GitView>),
+    Console(Box<crate::console::ConsoleView>),
+    Debug(Box<crate::debugger::DebugView>),
 }
 
 impl Tab {
@@ -361,6 +369,9 @@ impl Tab {
             Tab::Diagram(g) => g.id,
             Tab::Compare(c) => c.id,
             Tab::Notebook(n) => n.id,
+            Tab::Git(g) => g.id,
+            Tab::Console(c) => c.id,
+            Tab::Debug(d) => d.id,
         }
     }
 }
@@ -386,6 +397,9 @@ impl TabViewer for State {
                 n.is_dirty(),
                 n.conn.as_deref().map(|c| self.conn_name(c)).unwrap_or_else(|| "no connection".into()),
             ),
+            Tab::Git(g) => (icon::GIT_BRANCH, "Git".to_string(), false, g.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            Tab::Console(c) => (icon::TERMINAL_WINDOW, "SQLcl".to_string(), false, self.conn_name(&c.conn)),
+            Tab::Debug(d) => (icon::BUG, format!("Debug {}", d.obj.name), false, self.conn_name(&d.conn)),
         };
         let style = self.ctx.global_style();
         let p = theme::pal(style.visuals.dark_mode);
@@ -413,6 +427,9 @@ impl TabViewer for State {
             Tab::Diagram(g) => g.ui(ui, self),
             Tab::Compare(c) => c.ui(ui, self),
             Tab::Notebook(n) => n.ui(ui, self),
+            Tab::Git(g) => g.ui(ui, self),
+            Tab::Console(c) => c.ui(ui, self),
+            Tab::Debug(d) => d.ui(ui, self),
         }
     }
 
@@ -511,6 +528,7 @@ impl App {
             ddl: None,
             copy: None,
             tests: None,
+            git_pick: None,
             tree_filter: String::new(),
         };
         let win_buttons = theme::window_buttons();
@@ -657,6 +675,20 @@ impl App {
                         }
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::Debug { conn, obj } => {
+                    self.push_tab(Tab::Debug(Box::new(crate::debugger::DebugView::new(conn, obj))));
+                }
+                Action::OpenConsole(conn) => {
+                    let c = crate::console::ConsoleView::new(conn, &self.s);
+                    self.push_tab(Tab::Console(Box::new(c)));
+                }
+                Action::OpenGit => {
+                    let dir = self.active_sheet().and_then(|w| w.path.as_ref().and_then(|p| p.parent()).map(|d| d.to_path_buf()));
+                    match dir {
+                        Some(d) => self.push_tab(Tab::Git(Box::new(crate::git::GitView::new(d)))),
+                        None => self.s.git_pick = Some(Task::spawn(&self.s.ctx, || Ok(rfd::FileDialog::new().pick_folder()))),
+                    }
                 }
                 Action::RunTests { conn, target } => {
                     self.s.tests = Some(crate::utplsql::TestDlg::new(conn, target, &mut self.s));
@@ -809,6 +841,9 @@ impl App {
                 if ui.button("New worksheet\tCtrl+N").clicked() {
                     let conn = self.active_sheet().and_then(|w| w.conn.clone());
                     self.s.actions.push(Action::NewSheet { conn, text: String::new(), path: None });
+                }
+                if ui.button("Git…").clicked() {
+                    self.s.actions.push(Action::OpenGit);
                 }
                 if ui.button("New notebook").clicked() {
                     self.s.actions.push(Action::NewNotebook);
@@ -1002,6 +1037,9 @@ impl App {
             Tab::Diagram(g) => (Some(g.conn.clone()), format!("ER diagram of {}", g.schema)),
             Tab::Compare(c) => (Some(c.src_conn.clone()), "Schema compare".to_string()),
             Tab::Notebook(n) => (n.conn.clone(), n.path.as_ref().map_or("Notebook (not saved)".into(), |p| p.display().to_string())),
+            Tab::Git(g) => (None, g.dir.display().to_string()),
+            Tab::Console(c) => (Some(c.conn.clone()), "SQLcl console".to_string()),
+            Tab::Debug(d) => (Some(d.conn.clone()), format!("Debugging {}.{}", d.obj.schema, d.obj.name)),
         }) else {
             return;
         };
@@ -1067,6 +1105,12 @@ impl App {
         self.shortcuts_ui(ctx);
         self.about_ui(ctx);
         self.ic_ui(ctx);
+        if let Some(r) = self.s.git_pick.as_mut().and_then(|t| t.poll()) {
+            self.s.git_pick = None;
+            if let Ok(Some(d)) = r {
+                self.push_tab(Tab::Git(Box::new(crate::git::GitView::new(d))));
+            }
+        }
         if let Some(r) = self.s.file_task.as_mut().and_then(|t| t.poll()) {
             self.s.file_task = None;
             if let Ok(Some(path)) = r {
@@ -1437,7 +1481,7 @@ impl App {
         let mut open = true;
         let mut insert = None;
         let mut clear = false;
-        egui::Window::new("SQL history").pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).default_size([720.0, 460.0]).show(ctx, |ui| {
+        egui::Window::new("SQL history").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).default_size([720.0, 460.0]).show(ctx, |ui| {
             let p = theme::of(ui);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.s.history_filter).hint_text("Search").desired_width(280.0));
@@ -1493,7 +1537,7 @@ impl App {
         }
         let mut open = true;
         let before = self.s.store.settings.clone();
-        egui::Window::new("Settings").pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Settings").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).show(ctx, |ui| {
             let st = &mut self.s.store.settings;
             egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 ui.label("Rows per fetch");
@@ -1510,6 +1554,9 @@ impl App {
                 ui.end_row();
                 ui.label("DBMS_OUTPUT");
                 ui.checkbox(&mut st.capture_output, "Capture for new connections");
+                ui.end_row();
+                ui.label("SQLcl");
+                ui.add(egui::TextEdit::singleline(&mut st.sqlcl).hint_text("empty: use the PATH").desired_width(220.0));
                 ui.end_row();
                 ui.label("TNS_ADMIN folder");
                 ui.add(egui::TextEdit::singleline(&mut st.tns_admin).hint_text("tnsnames.ora, sqlnet.ora").desired_width(220.0))
@@ -1528,12 +1575,13 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Keyboard shortcuts").pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Keyboard shortcuts").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).show(ctx, |ui| {
             egui::Grid::new("keys").num_columns(2).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
                 for (k, what) in [
                     ("Ctrl+Enter", "Run statement at cursor or selection"),
                     ("F5 / Ctrl+Shift+Enter", "Run script"),
                     ("F10 / Ctrl+E", "Explain plan"),
+                    ("F6", "Autotrace (runs the statement)"),
                     ("F11 / F12", "Commit / Roll back"),
                     ("Ctrl+Space", "Complete names and keywords"),
                     ("Ctrl+Shift+F", "Format statement or selection"),
@@ -1545,6 +1593,7 @@ impl App {
                     ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
                     ("Ctrl+W", "Close tab"),
                     ("F8", "SQL history"),
+                    ("F5 / F10 / F11 / Shift+F11", "Debugger: continue, step over, into, out"),
                     ("Ctrl+B", "Toggle sidebar"),
                     ("Ctrl+C in a grid", "Copy selected cells"),
                     ("Double-click a cell", "Edit (table data) or view value"),
@@ -1563,7 +1612,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("About").pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        egui::Window::new("About").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.heading(format!("Hematite {}", env!("CARGO_PKG_VERSION")));
             ui.label("SQL workbench for Oracle and PostgreSQL, written in Rust with egui.");
             ui.label(format!("Settings: {}", store::config_dir().display()));

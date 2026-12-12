@@ -40,7 +40,7 @@ support is an MCP server only, with no API key inside Hematite.
       (DBMS_DATAPUMP); PostgreSQL and MySQL equivalents where they exist
 
 ## 5. Debugger
-- [ ] PL/SQL debugger through DBMS_DEBUG: breakpoints in the gutter, step
+- [x] PL/SQL debugger through DBMS_DEBUG: breakpoints in the gutter, step
       over/into/out, variables, call stack
 
 ## 6. Modeling and migration
@@ -56,8 +56,8 @@ support is an MCP server only, with no API key inside Hematite.
 
 ## 8. Integrations
 - [x] utPLSQL test runner (documentation report, failures marked)
-- [ ] Git: status, diff and commit for the worksheet folder
-- [ ] SQLcl console tab (Liquibase `lb`, Data Pump CLI), when SQLcl is installed
+- [x] Git: status, diff and commit for the worksheet folder
+- [x] SQLcl console tab (Liquibase `lb`, Data Pump CLI), when SQLcl is installed (not tested against a real SQLcl)
 - [x] APEX: application list and export (not tested: no APEX in the test database)
 - [x] MCP server: `hematite mcp` (list connections and schemas, describe,
       read-only query) for Claude Code, Claude Desktop and Copilot

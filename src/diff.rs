@@ -150,7 +150,8 @@ pub struct Item {
 
 /// Differences that make `target` (schema `tschema`) look like `source`.
 pub fn compare(source: &Snapshot, target: &Snapshot, tschema: &str, d: Dialect) -> Vec<Item> {
-    let qual = |s: &str| s.replace(SCHEMA, &format!("{}.", sql::ident(tschema, d)));
+    // DBMS_METADATA output starts with a line break and indentation
+    let qual = |s: &str| s.trim().replace(SCHEMA, &format!("{}.", sql::ident(tschema, d)));
     let mut out = Vec::new();
     for (name, (cols, ddl)) in &source.tables {
         match target.tables.get(name) {
@@ -380,7 +381,7 @@ impl CompareView {
             }
             ui.separator();
             let h = ui.available_height();
-            egui::ScrollArea::vertical().id_salt(("cmp_list", self.id)).max_height(h * 0.3).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("cmp_list", self.id)).max_height(h * 0.3).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new(("cmp_items", self.id)).num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                     for (i, it) in self.items.iter().enumerate() {
                         ui.checkbox(&mut self.picked[i], "");

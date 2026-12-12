@@ -110,6 +110,8 @@ pub struct Settings {
     pub sidebar: bool,
     /// Folder with tnsnames.ora and sqlnet.ora; empty means $TNS_ADMIN.
     pub tns_admin: String,
+    /// SQLcl launcher (`sql`); empty means look on the PATH.
+    pub sqlcl: String,
 }
 
 impl Default for Settings {
@@ -123,6 +125,7 @@ impl Default for Settings {
             capture_output: true,
             sidebar: true,
             tns_admin: String::new(),
+            sqlcl: String::new(),
         }
     }
 }
