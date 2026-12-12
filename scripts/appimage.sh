@@ -6,8 +6,9 @@ cd "$(dirname "$0")/.."
 v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 a=target/AppDir
 rm -rf "$a"
-mkdir -p "$a/usr/bin" "$a/usr/share/applications" "$a/usr/share/icons/hicolor/256x256/apps"
+mkdir -p "$a/usr/bin" "$a/usr/share/applications" "$a/usr/share/icons/hicolor/256x256/apps" "$a/usr/share/licenses/hematite"
 cp target/release/hematite "$a/usr/bin/"
+cp LICENSE THIRD-PARTY-NOTICES.txt "$a/usr/share/licenses/hematite/"
 cp assets/hematite.desktop "$a/" && cp assets/hematite.desktop "$a/usr/share/applications/"
 cp assets/hematite-256.png "$a/hematite.png" && cp assets/hematite-256.png "$a/usr/share/icons/hicolor/256x256/apps/hematite.png"
 ln -s hematite.png "$a/.DirIcon"
