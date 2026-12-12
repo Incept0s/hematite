@@ -326,8 +326,7 @@ by CI and has not run on a real Mac yet. Intel Macs are not built.
 
 Known limits: Kerberos works for Oracle only; closing a MySQL result with many
 unread rows reads the rest first; the SQLcl console and APEX export have not
-been tried against a real SQLcl or APEX. The [roadmap](docs/ROADMAP.md) lists
-what is done and what is left.
+been tried against a real SQLcl or APEX.
 
 ## Contributing
 

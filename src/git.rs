@@ -8,10 +8,9 @@ use crate::theme;
 use egui::RichText;
 use egui_phosphor::regular as icon;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> R<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| DbError::new(format!("git: {e}")))?;
+    let out = crate::store::command("git").arg("-C").arg(dir).args(args).output().map_err(|e| DbError::new(format!("git: {e}")))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

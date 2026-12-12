@@ -1,32 +1,70 @@
 //! Everything that is written to disk: connections, settings, history, open
-//! worksheets. Passwords go to the desktop keyring through `secret-tool`.
+//! worksheets. Passwords go to the system keyring: the macOS Keychain, the
+//! Windows Credential Manager, or the desktop keyring through `secret-tool`.
 
 use crate::db::ConnectParams;
 use crate::sql::Dialect;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+/// The user's home folder (USERPROFILE on Windows).
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_default()
+}
+
+/// A command for a helper program. On Windows it gets no console window:
+/// a GUI app starting curl, tar, git or SQLcl would flash one otherwise.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
 
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback))
+        .unwrap_or_else(|| home().join(fallback))
         .join("hematite")
 }
 
 /// macOS keeps settings and data together in Application Support.
 fn mac_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Hematite")
+    home().join("Library/Application Support/Hematite")
+}
+
+/// Windows: settings roam with the profile (APPDATA), the downloaded Oracle client stays local (LOCALAPPDATA).
+fn win_dir(var: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(home).join("Hematite")
 }
 
 pub fn config_dir() -> PathBuf {
-    if cfg!(target_os = "macos") { mac_dir() } else { xdg("XDG_CONFIG_HOME", ".config") }
+    if cfg!(target_os = "macos") {
+        mac_dir()
+    } else if cfg!(windows) {
+        win_dir("APPDATA")
+    } else {
+        xdg("XDG_CONFIG_HOME", ".config")
+    }
 }
 
 pub fn data_dir() -> PathBuf {
-    if cfg!(target_os = "macos") { mac_dir() } else { xdg("XDG_DATA_HOME", ".local/share") }
+    if cfg!(target_os = "macos") {
+        mac_dir()
+    } else if cfg!(windows) {
+        win_dir("LOCALAPPDATA")
+    } else {
+        xdg("XDG_DATA_HOME", ".local/share")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -264,7 +302,26 @@ pub fn password_clear(id: &str) {
     let _ = security_framework::passwords::delete_generic_password("Hematite", id);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn password_get(id: &str) -> Option<String> {
+    keyring::Entry::new("Hematite", id).ok()?.get_password().ok()
+}
+
+#[cfg(windows)]
+pub fn password_set(id: &str, _label: &str, password: &str) -> Result<(), String> {
+    keyring::Entry::new("Hematite", id)
+        .and_then(|e| e.set_password(password))
+        .map_err(|e| format!("The Credential Manager refused the password: {e}"))
+}
+
+#[cfg(windows)]
+pub fn password_clear(id: &str) {
+    if let Ok(e) = keyring::Entry::new("Hematite", id) {
+        let _ = e.delete_credential();
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn password_get(id: &str) -> Option<String> {
     let out = Command::new("secret-tool").args(["lookup", "application", "hematite", "connection", id]).output().ok()?;
     if !out.status.success() || out.stdout.is_empty() {
@@ -273,8 +330,9 @@ pub fn password_get(id: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn password_set(id: &str, label: &str, password: &str) -> Result<(), String> {
+    use std::process::Stdio;
     let mut child = Command::new("secret-tool")
         .args(["store", &format!("--label=Hematite: {label}"), "application", "hematite", "connection", id])
         .stdin(Stdio::piped())
@@ -291,7 +349,7 @@ pub fn password_set(id: &str, label: &str, password: &str) -> Result<(), String>
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn password_clear(id: &str) {
     let _ = Command::new("secret-tool").args(["clear", "application", "hematite", "connection", id]).status();
 }
@@ -322,7 +380,11 @@ pub fn parse_jdbc(url: &str, p: &mut ConnectParams) {
 
 /// Connections saved by Oracle SQL Developer (without passwords).
 pub fn sqldeveloper_connections() -> Vec<ConnConfig> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".sqldeveloper");
+    let home = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(home).join("SQL Developer")
+    } else {
+        home().join(".sqldeveloper")
+    };
     let mut files: Vec<PathBuf> = std::fs::read_dir(&home)
         .into_iter()
         .flatten()
@@ -369,8 +431,10 @@ pub fn sqldeveloper_connections() -> Vec<ConnConfig> {
 
 // ---- Oracle Instant Client ----------------------------------------------------
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const IC_URL: &str = "https://download.oracle.com/otn_software/linux/instantclient/instantclient-basiclite-linuxx64.zip";
+#[cfg(windows)]
+const IC_URL: &str = "https://download.oracle.com/otn_software/nt/instantclient/instantclient-basiclite-windows.zip";
 #[cfg(target_os = "macos")]
 const IC_URL: &str = "https://download.oracle.com/otn_software/mac/instantclient/instantclient-basiclite-macos-arm64.dmg";
 
@@ -381,14 +445,14 @@ fn has_client(dir: &Path) -> bool {
         .flatten()
         .any(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with("libclntsh.so") || n.starts_with("libclntsh.dylib")
+            n.starts_with("libclntsh.so") || n.starts_with("libclntsh.dylib") || n.eq_ignore_ascii_case("oci.dll")
         })
 }
 
 /// The Instant Client directory to load, if one is installed in a known place.
 /// `None` lets ODPI-C search the usual library path.
 pub fn instant_client_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = home();
     // macOS: Oracle's install_ic.sh copies the client to ~/Downloads
     let mut roots = vec![data_dir(), home.join(".local/opt"), PathBuf::from("/opt/oracle"), home.join("Downloads")];
     if let Some(oh) = std::env::var_os("ORACLE_HOME") {
@@ -453,6 +517,13 @@ fn install_dmg(dmg: &Path, dir: &Path) -> bool {
     ok
 }
 
+/// Windows 10 and 11 ship bsdtar, which reads zip files.
+#[cfg(windows)]
+fn unzip(zip: &Path, dir: &Path) -> bool {
+    command("tar").arg("-xf").arg(zip).arg("-C").arg(dir).status().is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
 fn unzip(zip: &Path, dir: &Path) -> bool {
     match Command::new("unzip").arg("-qo").arg(zip).arg("-d").arg(dir).status() {
         Ok(s) => s.success(),
@@ -472,7 +543,7 @@ pub fn unpack_wallet(zip: &Path) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if !unzip(zip, &dir) {
-        return Err(format!("Could not unpack {} (needs unzip or python3).", zip.display()));
+        return Err(format!("Could not unpack {}.", zip.display()));
     }
     Ok(dir)
 }
@@ -487,7 +558,7 @@ pub fn download_instant_client() -> Result<PathBuf, String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let zip = dir.join(if cfg!(target_os = "macos") { "instantclient.dmg" } else { "instantclient.zip" });
-    let st = Command::new("curl")
+    let st = command("curl")
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&zip)
         .arg(IC_URL)
@@ -499,9 +570,9 @@ pub fn download_instant_client() -> Result<PathBuf, String> {
     let ok = if cfg!(target_os = "macos") { install_dmg(&zip, &dir) } else { unzip(&zip, &dir) };
     let _ = std::fs::remove_file(&zip);
     if !ok {
-        return Err("Could not unpack the archive (needs unzip or python3).".into());
+        return Err("Could not unpack the archive.".into());
     }
-    instant_client_dir().ok_or_else(|| "Archive unpacked but libclntsh was not found.".into())
+    instant_client_dir().ok_or_else(|| "Archive unpacked but the Oracle client library was not found.".into())
 }
 
 #[cfg(test)]

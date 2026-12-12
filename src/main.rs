@@ -1,3 +1,6 @@
+// release builds on Windows open no console window; `hematite mcp` still talks over the pipes its client gives it
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod chart;
 mod console;
@@ -23,11 +26,12 @@ mod tree;
 mod utplsql;
 mod worksheet;
 
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 /// Instant Client's libraries find each other only through the loader path,
 /// so start once more with it set when the client lives in a private folder.
-/// macOS needs nothing: ODPI-C loads the client from `lib_dir` there.
+/// macOS and Windows need nothing: ODPI-C loads the client from `lib_dir` there.
 #[cfg(not(target_os = "linux"))]
 fn ensure_oracle_lib_path() {}
 
@@ -50,6 +54,18 @@ fn ensure_oracle_lib_path() {
 }
 
 /// Replace this process with a fresh one (after installing Instant Client).
+#[cfg(windows)]
+pub fn restart() {
+    if let Ok(exe) = std::env::current_exe() {
+        match std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => eprintln!("hematite: restart failed: {e}"),
+        }
+    }
+}
+
+/// Replace this process with a fresh one (after installing Instant Client).
+#[cfg(unix)]
 pub fn restart() {
     if let Ok(exe) = std::env::current_exe() {
         let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env_remove("HEMATITE_REEXEC").exec();

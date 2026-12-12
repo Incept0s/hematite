@@ -93,8 +93,16 @@ fn font_file(setting: &str, _fallback: &str) -> Option<Vec<u8>> {
     files.iter().find_map(|f| std::fs::read(f).ok())
 }
 
+/// Windows system fonts: Segoe UI, and Cascadia Mono (Windows 11) or Consolas.
+#[cfg(windows)]
+fn font_file(setting: &str, _fallback: &str) -> Option<Vec<u8>> {
+    let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+    let files: &[&str] = if setting == "font-name" { &["segoeui.ttf"] } else { &["CascadiaMono.ttf", "consola.ttf"] };
+    files.iter().find_map(|f| std::fs::read(dir.join(f)).ok())
+}
+
 /// Resolve a GNOME font setting like "Adwaita Sans 11" to a font file.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn font_file(setting: &str, fallback: &str) -> Option<Vec<u8>> {
     let spec = gsetting(setting).unwrap_or_else(|| fallback.into());
     let family = spec.rsplit_once(' ').filter(|(_, size)| size.parse::<f32>().is_ok()).map_or(spec.as_str(), |(f, _)| f);
@@ -161,6 +169,16 @@ pub fn animations_enabled() -> bool {
         let out = Command::new("defaults").args(["read", "com.apple.universalaccess", "reduceMotion"]).output();
         return !out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
     }
+    #[cfg(windows)]
+    {
+        // Settings > Accessibility > Visual effects > Animation effects
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        // SAFETY: the call writes one BOOL into `on`
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+        return on != 0;
+    }
+    #[allow(unreachable_code)]
     gsetting("enable-animations").is_none_or(|v| v != "false")
 }
 

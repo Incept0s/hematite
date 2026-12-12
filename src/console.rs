@@ -8,7 +8,7 @@ use crate::theme;
 use egui::RichText;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// The SQLcl launcher: the setting, then PATH, then the usual install folders.
@@ -16,9 +16,13 @@ pub fn find_sqlcl(setting: &str) -> Option<PathBuf> {
     if !setting.trim().is_empty() {
         return Some(PathBuf::from(setting.trim()));
     }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("sql")).collect()).unwrap_or_default();
-    candidates.extend([home.join(".local/opt/sqlcl/bin/sql"), home.join("sqlcl/bin/sql"), PathBuf::from("/opt/sqlcl/bin/sql"), PathBuf::from("/opt/oracle/sqlcl/bin/sql")]);
+    let home = crate::store::home();
+    let sql = if cfg!(windows) { "sql.exe" } else { "sql" };
+    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join(sql)).collect()).unwrap_or_default();
+    candidates.extend([home.join(".local/opt/sqlcl/bin").join(sql), home.join("sqlcl/bin").join(sql), PathBuf::from("/opt/sqlcl/bin/sql"), PathBuf::from("/opt/oracle/sqlcl/bin/sql")]);
+    if cfg!(windows) {
+        candidates.push(PathBuf::from("C:\\sqlcl\\bin\\sql.exe"));
+    }
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -63,7 +67,7 @@ impl ConsoleView {
             return;
         };
         let Some(params) = st.params(&self.conn) else { return };
-        let mut cmd = Command::new(&bin);
+        let mut cmd = crate::store::command(&bin);
         cmd.arg("/nolog").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if !params.wallet.trim().is_empty() {
             cmd.env("TNS_ADMIN", params.wallet.trim());
