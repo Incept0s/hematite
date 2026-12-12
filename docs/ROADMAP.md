@@ -15,10 +15,11 @@ support is an MCP server only, with no API key inside Hematite.
 - [x] Oracle wallet / cloud wallet (Autonomous) and Kerberos (external auth)
 
 ## 2. macOS
-- [ ] Portable code: Keychain through `security`, Instant Client via
+- [x] Portable code: Keychain through `security`, Instant Client via
       `lib_dir`, system fonts, native traffic-light title bar, Cmd shortcuts
-- [ ] Instant Client download for macOS (arm64 DMG)
-- [ ] GitHub repo (private), CI for Linux and macOS, unsigned `.app` in a `.dmg`
+- [x] Instant Client download for macOS (arm64 DMG)
+- [x] GitHub repo (private), CI for Linux and macOS, unsigned `.app` in a `.dmg`
+      (CI builds and tests it; not yet run on a real Mac)
 
 ## 3. Data
 - [x] Edit query results in worksheets (single-table queries with ROWID/ctid/PK)
