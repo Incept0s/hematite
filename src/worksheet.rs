@@ -84,8 +84,13 @@ pub struct Worksheet {
     script: String,
     output: String,
     output_unread: bool,
-    /// Width the toolbar needs with its labels; narrower windows get icons only.
-    toolbar_full_w: f32,
+    /// Toolbar density for the window width: 0 labels, 1 icons only, 2 also a "more" menu.
+    toolbar_level: usize,
+    /// Widths of what the denser toolbar levels hide: run and transaction buttons, Auto-commit and file
+    /// tools; and of the "more" menu that holds them.
+    toolbar_mid_w: f32,
+    toolbar_tail_w: f32,
+    toolbar_more_w: f32,
     plan: Option<Grid>,
     plan_task: Option<(usize, Task<Table>)>,
     pane: Pane,
@@ -329,7 +334,10 @@ impl Worksheet {
             script: String::new(),
             output: String::new(),
             output_unread: false,
-            toolbar_full_w: 0.0,
+            toolbar_level: 0,
+            toolbar_mid_w: 0.0,
+            toolbar_tail_w: 0.0,
+            toolbar_more_w: 0.0,
             plan: None,
             plan_task: None,
             pane: Pane::Results,
@@ -821,12 +829,22 @@ impl Worksheet {
     fn toolbar(&mut self, ui: &mut egui::Ui, st: &mut State) {
         let p = theme::of(ui);
         let running = self.run.is_some();
-        let compact = self.toolbar_full_w > ui.available_width();
+        // before drawing: a row that overflows widens the ui to fit it
+        let avail = ui.available_width();
+        // 0 labels, 1 icons only, 2 Auto-commit and file tools in the "more" menu, 3 run and transaction buttons too
+        let level = self.toolbar_level;
+        let compact = level >= 1;
+        const COMBO_W: [f32; 2] = [200.0, 150.0];
         let label = |glyph: &str, text: &str| if compact { glyph.to_string() } else { format!("{glyph}  {text}") };
+        let item = |ui: &mut egui::Ui, on: bool, text: &str, key: &str| ui.add_enabled_ui(on, |ui| theme::menu_item(ui, text, key)).inner.clicked();
+        let mut autocommit = None;
+        let mut connect_shown = false;
+        // widths of what the denser levels hide, measured while it is shown
+        let (mut mid_w, mut tail_w, mut more_w) = (self.toolbar_mid_w, self.toolbar_tail_w, self.toolbar_more_w);
         let bar = ui.horizontal(|ui| {
             let name = self.conn.as_deref().map(|c| st.conn_name(c)).unwrap_or_else(|| "Choose connection".into());
             let before = self.conn.clone();
-            egui::ComboBox::from_id_salt(("sheet_conn", self.id)).selected_text(format!("{}  {name}", icon::DATABASE)).width(if compact { 150.0 } else { 200.0 }).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("sheet_conn", self.id)).selected_text(format!("{}  {name}", icon::DATABASE)).width(COMBO_W[compact as usize]).show_ui(ui, |ui| {
                 for c in &st.store.conns {
                     ui.selectable_value(&mut self.conn, Some(c.id.clone()), &c.name);
                 }
@@ -857,8 +875,11 @@ impl Worksheet {
             if let Some(c) = self.conn.as_deref() {
                 if st.is_connecting(c) {
                     ui.spinner();
-                } else if !connected && ui.button(format!("{}  Connect", icon::PLUG)).clicked() {
-                    st.connect(c);
+                } else if !connected {
+                    connect_shown = true;
+                    if ui.button(label(icon::PLUG, "Connect")).on_hover_text("Connect").clicked() {
+                        st.connect(c);
+                    }
                 }
             }
             ui.separator();
@@ -866,18 +887,22 @@ impl Worksheet {
             if run_btn.on_hover_text("Run statement at cursor or selection (Ctrl+Enter)").clicked() {
                 self.start_run(st, false);
             }
-            if ui.add_enabled(!running, egui::Button::new(label(icon::FAST_FORWARD, "Script"))).on_hover_text("Run as script (F5)").clicked() {
-                self.start_run(st, true);
-            }
-            if ui.add_enabled(!running, egui::Button::new(label(icon::TREE_STRUCTURE, "Explain"))).on_hover_text("Explain plan (F10)").clicked() {
-                self.explain(st, false);
-            }
-            if ui
-                .add_enabled(!running, egui::Button::new(icon::GAUGE))
-                .on_hover_text("Autotrace (F6): run the statement, then show the plan with actual rows and times. DML really runs.")
-                .clicked()
-            {
-                self.explain(st, true);
+            let x = ui.cursor().min.x;
+            if level < 3 {
+                if ui.add_enabled(!running, egui::Button::new(label(icon::FAST_FORWARD, "Script"))).on_hover_text("Run as script (F5)").clicked() {
+                    self.start_run(st, true);
+                }
+                if ui.add_enabled(!running, egui::Button::new(label(icon::TREE_STRUCTURE, "Explain"))).on_hover_text("Explain plan (F10)").clicked() {
+                    self.explain(st, false);
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new(icon::GAUGE))
+                    .on_hover_text("Autotrace (F6): run the statement, then show the plan with actual rows and times. DML really runs.")
+                    .clicked()
+                {
+                    self.explain(st, true);
+                }
+                mid_w = ui.cursor().min.x - x;
             }
             if running {
                 if ui.button(format!("{}  Cancel", icon::STOP)).on_hover_text("Interrupt the running statement").clicked() {
@@ -894,58 +919,122 @@ impl Worksheet {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }
-            ui.separator();
-            let pending = self.conn.as_deref().and_then(|c| st.conns.get(c)).is_some_and(|l| l.tx_pending);
-            let commit_text = RichText::new(label(icon::CHECK, "Commit"));
-            let commit = egui::Button::new(if pending { commit_text.color(p.warn) } else { commit_text });
-            if ui.add_enabled(connected, commit).on_hover_text("Commit (F11)").clicked() {
-                self.end_tx(st, true);
-            }
-            if ui.add_enabled(connected, egui::Button::new(label(icon::ARROW_COUNTER_CLOCKWISE, "Rollback"))).on_hover_text("Roll back (F12)").clicked() {
-                self.end_tx(st, false);
-            }
-            if let Some(c) = self.conn.clone()
-                && let Some(live) = st.conns.get_mut(&c)
-            {
-                let mut ac = live.autocommit;
-                if theme::check(ui, &mut ac, "Auto-commit").on_hover_text("Commit after every statement").changed() {
-                    live.autocommit = ac;
-                    if let Some(s) = &live.main {
-                        s.run(&st.ctx, move |db| {
-                            db.set_autocommit(ac);
-                            Ok(())
-                        });
-                    }
+            let x = ui.cursor().min.x;
+            if level < 3 {
+                ui.separator();
+                let pending = self.conn.as_deref().and_then(|c| st.conns.get(c)).is_some_and(|l| l.tx_pending);
+                let commit_text = RichText::new(label(icon::CHECK, "Commit"));
+                let commit = egui::Button::new(if pending { commit_text.color(p.warn) } else { commit_text });
+                if ui.add_enabled(connected, commit).on_hover_text("Commit (F11)").clicked() {
+                    self.end_tx(st, true);
                 }
+                if ui.add_enabled(connected, egui::Button::new(label(icon::ARROW_COUNTER_CLOCKWISE, "Rollback"))).on_hover_text("Roll back (F12)").clicked() {
+                    self.end_tx(st, false);
+                }
+                mid_w += ui.cursor().min.x - x;
             }
-            ui.separator();
-            if ui.button(icon::TEXT_ALIGN_LEFT).on_hover_text("Format SQL (Ctrl+Shift+F)").clicked() {
-                self.format_sql(st);
-            }
-            if ui.button(icon::MAGNIFYING_GLASS).on_hover_text("Find and replace (Ctrl+F)").clicked() {
-                self.editor.open_find(false);
-            }
-            if ui.button(icon::FLOPPY_DISK).on_hover_text("Save (Ctrl+S)").clicked() {
-                self.save(st, false);
-            }
-            if ui.button(icon::FOLDER_OPEN).on_hover_text("Open file (Ctrl+O)").clicked() {
-                st.actions.push(Action::OpenFile);
+            let ac = self.conn.as_deref().and_then(|c| st.conns.get(c)).map(|l| l.autocommit);
+            let x = ui.cursor().min.x;
+            if level < 2 {
+                if let Some(mut ac) = ac
+                    && theme::check(ui, &mut ac, "Auto-commit").on_hover_text("Commit after every statement").changed()
+                {
+                    autocommit = Some(ac);
+                }
+                ui.separator();
+                if ui.button(icon::TEXT_ALIGN_LEFT).on_hover_text("Format SQL (Ctrl+Shift+F)").clicked() {
+                    self.format_sql(st);
+                }
+                if ui.button(icon::MAGNIFYING_GLASS).on_hover_text("Find and replace (Ctrl+F)").clicked() {
+                    self.editor.open_find(false);
+                }
+                if ui.button(icon::FLOPPY_DISK).on_hover_text("Save (Ctrl+S)").clicked() {
+                    self.save(st, false);
+                }
+                if ui.button(icon::FOLDER_OPEN).on_hover_text("Open file (Ctrl+O)").clicked() {
+                    st.actions.push(Action::OpenFile);
+                }
+                tail_w = ui.cursor().min.x - x;
+            } else {
+                ui.separator();
+                ui.menu_button(icon::DOTS_THREE, |ui| {
+                    if level >= 3 {
+                        if item(ui, !running, "Run as script", "F5") {
+                            self.start_run(st, true);
+                        }
+                        if item(ui, !running, "Explain plan", "F10") {
+                            self.explain(st, false);
+                        }
+                        if item(ui, !running, "Autotrace", "F6") {
+                            self.explain(st, true);
+                        }
+                        ui.separator();
+                        if item(ui, connected, "Commit", "F11") {
+                            self.end_tx(st, true);
+                        }
+                        if item(ui, connected, "Roll back", "F12") {
+                            self.end_tx(st, false);
+                        }
+                        ui.separator();
+                    }
+                    if let Some(mut ac) = ac {
+                        if theme::menu_toggle(ui, &mut ac, "Auto-commit", "").changed() {
+                            autocommit = Some(ac);
+                        }
+                        ui.separator();
+                    }
+                    if item(ui, true, "Format SQL", "Ctrl+Shift+F") {
+                        self.format_sql(st);
+                    }
+                    if item(ui, true, "Find and replace", "Ctrl+F") {
+                        self.editor.open_find(false);
+                    }
+                    if item(ui, true, "Save", "Ctrl+S") {
+                        self.save(st, false);
+                    }
+                    if item(ui, true, "Open file…", "Ctrl+O") {
+                        st.actions.push(Action::OpenFile);
+                    }
+                })
+                .response
+                .on_hover_text("More");
+                more_w = ui.cursor().min.x - x;
             }
             // what the buttons took (the row's own rect always spans the whole width)
             ui.cursor().min.x - ui.max_rect().min.x - ui.spacing().item_spacing.x
         });
-        // while compact, add back what the dropped labels would take
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let labels: f32 = if compact {
-            ["Script", "Explain", "Commit", "Rollback"]
-                .iter()
-                .map(|t| ui.fonts_mut(|f| f.layout_no_wrap(format!("  {t}"), font.clone(), egui::Color32::WHITE).size().x))
-                .sum()
-        } else {
-            0.0
+        if let Some(ac) = autocommit
+            && let Some(live) = self.conn.as_deref().and_then(|c| st.conns.get_mut(c))
+        {
+            live.autocommit = ac;
+            if let Some(s) = &live.main {
+                s.run(&st.ctx, move |db| {
+                    db.set_autocommit(ac);
+                    Ok(())
+                });
+            }
+        }
+        (self.toolbar_mid_w, self.toolbar_tail_w, self.toolbar_more_w) = (mid_w, tail_w, more_w);
+        let w = bar.inner;
+        // the width one level less dense would take: this width plus what this level hides
+        let wider = match level {
+            0 => f32::INFINITY,
+            1 => {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let labels: f32 = ["Script", "Explain", "Commit", "Rollback", if connect_shown { "Connect" } else { "" }]
+                    .iter()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| ui.fonts_mut(|f| f.layout_no_wrap(format!("  {t}"), font.clone(), egui::Color32::WHITE).size().x))
+                    .sum();
+                w + labels + COMBO_W[0] - COMBO_W[1]
+            }
+            2 => w - more_w + tail_w,
+            _ => w + mid_w,
         };
-        self.toolbar_full_w = bar.inner + labels;
-        if (self.toolbar_full_w > ui.available_width()) != compact {
+        // a pixel of slack so rounding cannot flip it back and forth
+        let next = if w > avail && level < 3 { level + 1 } else if wider + 1.0 <= avail { level - 1 } else { level };
+        if next != level {
+            self.toolbar_level = next;
             ui.ctx().request_repaint();
         }
     }

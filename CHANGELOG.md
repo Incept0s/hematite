@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+* Third-party licenses: the full license texts of the bundled fonts (Inter,
+  JetBrains Mono, Phosphor and egui's fallback fonts) are in
+  THIRD-PARTY-NOTICES.txt, in every package, and under
+  **Hematite → About Hematite → Third-party licenses**.
+* The worksheet toolbar fits down to the smallest window, with the sidebar
+  open: when even icons do not fit, Auto-commit and the file tools, then the
+  run and transaction buttons, move into a "more" (…) menu.
+* README screenshots and the social preview show the 0.2.1 look.
+
 ## 0.2.1 (2026-12-12)
 
 A polish release: type, icons, contrast and alignment.
