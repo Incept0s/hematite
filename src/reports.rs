@@ -570,8 +570,7 @@ impl ReportsView {
                         let html: String = t.first_col().join("\n");
                         let path = crate::store::data_dir().join(format!("awr_{begin}_{b}.html"));
                         std::fs::write(&path, html).map_err(|e| DbError::new(e.to_string()))?;
-                        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                        let _ = std::process::Command::new(opener).arg(&path).spawn();
+                        crate::store::open(&path);
                         Ok(format!("AWR report saved to {}", path.display()))
                     }));
                 }

@@ -132,6 +132,7 @@ pub struct State {
     copy: Option<crate::copy::CopyDlg>,
     tests: Option<crate::utplsql::TestDlg>,
     git_pick: Option<Task<Option<PathBuf>>>,
+    pub updater: crate::update::Updater,
 }
 
 pub fn next_id() -> u64 {
@@ -523,6 +524,7 @@ impl App {
             shortcuts_open: false,
             about_open: false,
             ic_setup: None,
+            updater: crate::update::Updater::new(),
             file_task: None,
             import: None,
             ddl: None,
@@ -891,11 +893,22 @@ impl App {
                 if ui.button("Oracle Instant Client…").clicked() {
                     self.s.ic_setup = Some(None);
                 }
+                if ui.button("Check for updates…").clicked() {
+                    self.s.settings_open = true;
+                    self.s.updater.check_now(ui.ctx());
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let right: Vec<_> = right.iter().rev().copied().collect();
                 self.window_buttons(ui, &right);
+                if let Some(v) = self.s.updater.available.as_ref().map(|r| r.version.clone()) {
+                    let p = theme::of(ui);
+                    let b = egui::Button::new(RichText::new(format!("{}  Update to {v}", icon::DOWNLOAD_SIMPLE)).color(p.on_accent)).fill(p.accent);
+                    if ui.add(b).on_hover_text("A new version is available: open Settings → Updates").clicked() {
+                        self.s.settings_open = true;
+                    }
+                }
             });
         });
     }
@@ -1563,6 +1576,37 @@ impl App {
                     .on_hover_text("Used when the Oracle client starts; restart Hematite after changing it.");
                 ui.end_row();
             });
+            ui.add_space(6.0);
+            ui.separator();
+            let p = theme::of(ui);
+            let up = &mut self.s.updater;
+            ui.label(RichText::new("Updates").strong());
+            ui.checkbox(&mut st.update_check, "Check for a new version every 12 hours");
+            ui.horizontal(|ui| {
+                ui.label(format!("This is Hematite {}.", crate::update::CURRENT));
+                if ui.add_enabled(!up.busy(), egui::Button::new("Check now")).clicked() {
+                    up.check_now(ui.ctx());
+                }
+                if up.busy() {
+                    ui.spinner();
+                }
+            });
+            if !up.status.is_empty() {
+                ui.label(RichText::new(&up.status).color(p.muted));
+            }
+            if let Some(rel) = up.available.clone() {
+                ui.horizontal(|ui| {
+                    let can = up.kind != crate::update::Kind::Source && !up.busy();
+                    let b = egui::Button::new(RichText::new(format!("{}  Update now", icon::DOWNLOAD_SIMPLE)).color(p.on_accent)).fill(p.accent);
+                    if ui.add_enabled(can, b).clicked() {
+                        up.install_now(ui.ctx());
+                    }
+                    if ui.button("What's new").clicked() {
+                        store::open(&rel.page);
+                    }
+                });
+                ui.label(RichText::new(up.kind.how()).color(p.muted));
+            }
         });
         if self.s.store.settings != before {
             self.s.store.save_settings();
@@ -1722,6 +1766,15 @@ impl App {
         });
     }
 
+    /// Due update checks, and a notice the first time a newer version shows up.
+    fn updates(&mut self, ctx: &egui::Context) {
+        if let Some(rel) = self.s.updater.poll(ctx, self.s.store.settings.update_check) {
+            let text = format!("Hematite {} is available. Install it from Settings → Updates.", rel.version);
+            crate::update::notify("Hematite update", &text);
+            self.s.toast(text, ToastKind::Info);
+        }
+    }
+
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         if self.s.toasts.is_empty() {
             return;
@@ -1812,6 +1865,7 @@ impl eframe::App for App {
         self.guard_close(&ctx);
         self.handle_actions();
         self.dialogs(&ctx);
+        self.updates(&ctx);
         self.toasts_ui(&ctx);
         if self.last_save.elapsed() > Duration::from_secs(20) {
             self.save_sheets();

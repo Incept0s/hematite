@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -31,7 +31,7 @@ jobs:
           name: Hematite-macos-arm64
           path: target/macos/*.dmg
 
-  linux-tarball:
+  linux-packages:
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -46,19 +46,44 @@ jobs:
           cp target/release/hematite install.sh README.md LICENSE $d/
           cp -r assets $d/
           tar czf $d.tar.gz $d
-          cargo install cargo-generate-rpm --locked
+          cargo install cargo-generate-rpm cargo-deb --locked
           cargo generate-rpm
-          cp target/generate-rpm/*.rpm .
+          cargo deb --no-build
+          cp target/generate-rpm/*.rpm target/debian/*.deb .
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          APPIMAGETOOL=$PWD/appimagetool scripts/appimage.sh
+          cp target/*.AppImage .
       - uses: actions/upload-artifact@v4
         with:
           name: Hematite-linux-x86_64
           path: |
             hematite-*.tar.gz
             hematite-*.rpm
+            hematite_*.deb
+            Hematite-*.AppImage
+
+  windows-app:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: pwsh
+        run: |
+          cargo build --release --locked
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          dotnet tool install --global wix --version 5.0.2
+          wix build packaging/hematite.wxs -d Version=$v -o "Hematite-$v-windows-x64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hematite-windows-x64
+          path: Hematite-*.msi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-app, linux-tarball]
+    needs: [macos-app, linux-packages, windows-app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -66,11 +91,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      # the updater refuses to install a file that SHA256SUMS does not vouch for
+      - run: sha256sum *.dmg *.msi *.tar.gz *.rpm *.deb *.AppImage > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           # a draft: the notes get written and checked before anyone sees it
           draft: true
           files: |
             *.dmg
+            *.msi
             *.tar.gz
             *.rpm
+            *.deb
+            *.AppImage
+            SHA256SUMS

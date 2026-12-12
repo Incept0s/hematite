@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (2026-12-12)
+
+* Windows 10 and 11 (x64), with a per-user MSI installer.
+* Linux: .deb for Ubuntu 24.04+ and Debian 13+, and an AppImage.
+* Copy and paste now work with other programs (system clipboard).
+* Updates: Hematite checks GitHub for a new release at start and every 12
+  hours, shows a notice, and installs the update in place from
+  Settings → Updates after checking it against the release's SHA256SUMS.
+  The check can be turned off there.
+
 ## 0.1.0 (2026-12-12)
 
 First version.

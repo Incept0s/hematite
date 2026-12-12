@@ -1,0 +1,37 @@
+<!-- Windows installer (WiX 5): per-user install into %LOCALAPPDATA%\Programs\Hematite, no admin rights.
+     wix build packaging/hematite.wxs -d Version=X.Y.Z -o Hematite.msi -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- UpgradeCode never changes: it lets a new version replace the old one -->
+  <Package Name="Hematite" Manufacturer="Incept0s" Version="$(Version)" UpgradeCode="{71FB8695-EC93-4B89-82A3-ECE256F5CCF4}" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Hematite is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="hematite.ico" SourceFile="assets\hematite.ico" />
+    <Property Id="ARPPRODUCTICON" Value="hematite.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Incept0s/hematite" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Hematite">
+          <Component Id="App" Guid="{4BB012F6-60EA-4872-A005-800CB07E25FE}">
+            <File Id="HematiteExe" Source="target\release\hematite.exe" />
+            <RegistryValue Root="HKCU" Key="Software\Hematite" Name="App" Type="integer" Value="1" KeyPath="yes" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="{C67531E0-8A1B-44C9-95D8-E74A02816DE7}">
+        <Shortcut Id="StartMenuShortcut" Name="Hematite" Description="SQL workbench for Oracle, PostgreSQL and MySQL"
+                  Target="[INSTALLFOLDER]hematite.exe" WorkingDirectory="INSTALLFOLDER" Icon="hematite.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Hematite" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Package>
+</Wix>
