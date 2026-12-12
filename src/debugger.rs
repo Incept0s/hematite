@@ -128,23 +128,40 @@ impl Go {
     }
 }
 
+/// PL/SQL that prints `w<i>=<value>` for each watched variable in the paused frame.
+fn watch_lines(watches: &[String]) -> String {
+    watches
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            format!(
+                "    r := DBMS_DEBUG.GET_VALUE({}, 0, v, NULL);\n    DBMS_OUTPUT.PUT_LINE('w{i}=' || CASE r WHEN 0 THEN v ELSE '<not available>' END);\n",
+                quote(&w.to_uppercase())
+            )
+        })
+        .collect()
+}
+
+/// The watched values where the target is paused now, without stepping.
+pub fn peek(db: &mut dyn Db, watches: &[String]) -> R<Vec<(String, String)>> {
+    let kv = block(db, &format!("DECLARE r BINARY_INTEGER; v VARCHAR2(4000);\nBEGIN\n{}END;", watch_lines(watches)))?;
+    Ok(watches.iter().enumerate().map(|(i, w)| (w.clone(), kv.get(&format!("w{i}")).cloned().unwrap_or_default())).collect())
+}
+
 /// Continue, then report where it stopped, the call stack and the watched values.
 pub fn go(db: &mut dyn Db, how: Go, watches: &[String]) -> R<Stop> {
     let mut plsql = format!(
-        "DECLARE ri DBMS_DEBUG.RUNTIME_INFO; r BINARY_INTEGER; bt VARCHAR2(32767); v VARCHAR2(4000);\n\
+        "DECLARE ri DBMS_DEBUG.RUNTIME_INFO; r BINARY_INTEGER; bt DBMS_DEBUG.BACKTRACE_TABLE; i BINARY_INTEGER; s VARCHAR2(32767); v VARCHAR2(4000);\n\
          BEGIN\n  r := DBMS_DEBUG.CONTINUE(ri, {}, DBMS_DEBUG.info_getLineInfo + DBMS_DEBUG.info_getStackDepth);\n\
          \x20 DBMS_OUTPUT.PUT_LINE('ret=' || r);\n  DBMS_OUTPUT.PUT_LINE('line=' || ri.line#);\n\
          \x20 DBMS_OUTPUT.PUT_LINE('owner=' || ri.program.owner);\n  DBMS_OUTPUT.PUT_LINE('name=' || ri.program.name);\n\
          \x20 DBMS_OUTPUT.PUT_LINE('ns=' || ri.program.namespace);\n  DBMS_OUTPUT.PUT_LINE('terminated=' || ri.terminated);\n\
-         \x20 IF NVL(ri.terminated, 0) = 0 THEN\n    DBMS_DEBUG.PRINT_BACKTRACE(bt);\n    DBMS_OUTPUT.PUT_LINE('stack=' || REPLACE(bt, CHR(10), CHR(31)));\n",
+         \x20 IF NVL(ri.terminated, 0) = 0 THEN\n    DBMS_DEBUG.PRINT_BACKTRACE(bt);\n    i := bt.LAST;\n    WHILE i IS NOT NULL LOOP\n\
+         \x20     s := s || NVL2(bt(i).name, bt(i).owner || '.' || bt(i).name, 'anonymous block') || CASE WHEN bt(i).line# > 0 THEN ' line ' || bt(i).line# END || CHR(31);\n\
+         \x20     i := bt.PRIOR(i);\n    END LOOP;\n    DBMS_OUTPUT.PUT_LINE('stack=' || s);\n",
         how.flags()
     );
-    for (i, w) in watches.iter().enumerate() {
-        plsql.push_str(&format!(
-            "    r := DBMS_DEBUG.GET_VALUE({}, 0, v, NULL);\n    DBMS_OUTPUT.PUT_LINE('w{i}=' || CASE r WHEN 0 THEN v ELSE '<not available>' END);\n",
-            quote(&w.to_uppercase())
-        ));
-    }
+    plsql.push_str(&watch_lines(watches));
     plsql.push_str("  END IF;\nEND;");
     let kv = block(db, &plsql)?;
     let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
@@ -273,6 +290,19 @@ impl DebugView {
         let Some(c) = &self.control else { return };
         let watches = self.watches.clone();
         self.step = Some(c.run(&st.ctx, move |db| go(db, how, &watches)));
+    }
+
+    /// A watch added while paused gets its value now, not at the next step.
+    fn refresh_watches(&mut self, st: &State) {
+        let (Some(c), Some(stop), None) = (&self.control, &self.stop, &self.step) else { return };
+        if stop.terminated {
+            return;
+        }
+        let (mut stop, watches) = (stop.clone(), self.watches.clone());
+        self.step = Some(c.run(&st.ctx, move |db| {
+            stop.watches = peek(db, &watches)?;
+            Ok(stop)
+        }));
     }
 
     fn poll(&mut self, st: &mut State) {
@@ -494,15 +524,24 @@ impl DebugView {
             if let Some(i) = remove {
                 self.watches.remove(i);
             }
+            let mut added = false;
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.new_watch).hint_text("variable name").desired_width(180.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.new_watch)
+                        // stable id: each added row moves the field, and a position-based id would hand focus to the row's remove button
+                        .id(egui::Id::unique(("debug-new-watch", &self.obj.schema, &self.obj.name)))
+                        .hint_text("variable name")
+                        .desired_width(180.0));
                 if (ui.button("Add").clicked() || theme::submitted(ui, &r)) && !self.new_watch.trim().is_empty() {
                     self.watches.push(self.new_watch.trim().to_string());
                     self.new_watch.clear();
+                    added = true;
                     // ready for the next name
                     r.request_focus();
                 }
             });
+            if added {
+                self.refresh_watches(st);
+            }
             ui.add_space(6.0);
             ui.label(RichText::new("Call stack").strong());
             for f in self.stop.iter().flat_map(|s| s.stack.iter()) {
@@ -586,7 +625,8 @@ mod tests {
         let stop = go(control.as_mut(), Go::Run, &["p_pct".into(), "p_empno".into()]).unwrap();
         assert_eq!((stop.name.as_str(), stop.line, stop.terminated), ("PAYROLL", line, false), "{stop:?}");
         assert_eq!(stop.watches, [("p_pct".to_string(), "10".to_string()), ("p_empno".to_string(), "7369".to_string())]);
-        assert!(!stop.stack.is_empty());
+        assert!(stop.stack[0].starts_with("DEMO.PAYROLL line "), "{:?}", stop.stack);
+        assert_eq!(peek(control.as_mut(), &["p_pct".into()]).unwrap(), [("p_pct".to_string(), "10".to_string())]);
         let next = go(control.as_mut(), Go::Over, &[]).unwrap();
         assert_eq!(next.line, line + 1, "{next:?}");
         let end = go(control.as_mut(), Go::Run, &[]).unwrap();

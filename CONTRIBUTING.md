@@ -38,9 +38,8 @@ podman run -d --name hematite-my -p 127.0.0.1:3307:3306 -e MYSQL_ROOT_PASSWORD=a
 LD_LIBRARY_PATH=/path/to/instantclient cargo test -- --include-ignored
 ```
 
-Some tests also expect a `demo` Oracle user with the classic EMP and DEPT
-tables, a `PAYROLL` package and `DEBUG CONNECT SESSION`; utPLSQL tests need
-utPLSQL installed.
+A few Oracle live tests expect extra sample objects (a second user with sample
+tables, a package, debug rights, utPLSQL). Read a test before running it.
 
 ## Layout
 

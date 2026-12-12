@@ -27,7 +27,7 @@ for Oracle, PostgreSQL and MySQL. Written in Rust, no Java needed.
   </tr>
 </table>
 
-<sub>Screenshots show sample data (the classic EMP/DEPT tables) in local test databases.</sub>
+<sub>Screenshots show an invented sample schema (an observatory log), not real data.</sub>
 
 ## Install
 

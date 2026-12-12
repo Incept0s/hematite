@@ -234,8 +234,8 @@ mod tests {
         // a write hidden in a function is stopped by the read-only transaction
         let e = call(&mut s, "pg", "with x as (insert into hematite_ro values (1) returning 1) select * from x").unwrap_err();
         assert!(e.contains("read-only"), "{e}");
-        assert!(call(&mut s, "my", "select count(*) as n from hematite_t").unwrap().contains("| n |"));
-        let d = s.call("describe", &json!({"connection": "my", "schema": "demo", "name": "hematite_t"})).unwrap();
+        assert!(call(&mut s, "my", "select count(*) as n from hematite_ro").unwrap().contains("| n |"));
+        let d = s.call("describe", &json!({"connection": "my", "schema": "demo", "name": "hematite_ro"})).unwrap();
         assert!(d.contains("## Columns") && d.contains("CREATE TABLE"), "{d}");
     }
 
