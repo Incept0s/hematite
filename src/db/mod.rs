@@ -321,12 +321,7 @@ impl Session {
             .name(format!("db {}", p.user))
             .spawn(move || {
                 let dialect = p.dialect.unwrap_or(Dialect::Oracle);
-                let res = catch_unwind(AssertUnwindSafe(|| match dialect {
-                    Dialect::Oracle => oracle::connect(&p),
-                    Dialect::Postgres => pg::connect(&p),
-                    Dialect::MySql => mysql::connect(&p),
-                }))
-                .unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
+                let res = catch_unwind(AssertUnwindSafe(|| connect(&p))).unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
                 let Connected { mut db, cancel, banner, schema } = match res {
                     Ok(c) => c,
                     Err(e) => {
@@ -374,6 +369,15 @@ impl Session {
     /// Interrupt the statement that is running now.
     pub fn cancel(&self) {
         self.canceller.cancel();
+    }
+}
+
+/// Open a connection on the calling thread.
+pub fn connect(p: &ConnectParams) -> R<Connected> {
+    match p.dialect.unwrap_or(Dialect::Oracle) {
+        Dialect::Oracle => oracle::connect(p),
+        Dialect::Postgres => pg::connect(p),
+        Dialect::MySql => mysql::connect(p),
     }
 }
 

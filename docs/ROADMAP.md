@@ -58,7 +58,7 @@ support is an MCP server only, with no API key inside Hematite.
 - [ ] Git: status, diff and commit for the worksheet folder
 - [ ] SQLcl console tab (Liquibase `lb`, Data Pump CLI), when SQLcl is installed
 - [ ] APEX: application list and export
-- [ ] MCP server: `hematite mcp` (list connections and schemas, describe,
+- [x] MCP server: `hematite mcp` (list connections and schemas, describe,
       read-only query) for Claude Code, Claude Desktop and Copilot
 
 ## 9. Smaller gaps

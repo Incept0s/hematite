@@ -6,6 +6,7 @@ mod editor;
 mod export;
 mod grid;
 mod import;
+mod mcp;
 mod objview;
 mod reports;
 mod sql;
@@ -50,6 +51,10 @@ pub fn restart() {
 
 fn main() -> eframe::Result {
     ensure_oracle_lib_path();
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        mcp::run();
+        return Ok(());
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title("Hematite")
         .with_app_id("hematite")
