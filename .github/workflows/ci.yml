@@ -54,6 +54,16 @@ jobs:
           chmod +x appimagetool
           APPIMAGETOOL=$PWD/appimagetool scripts/appimage.sh
           cp target/*.AppImage .
+          # Arch package: makepkg will not run as root, so a build user in an archlinux container
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/arch-out:/out" archlinux:latest bash -euc '
+            pacman -Syu --noconfirm --needed base-devel >/dev/null
+            useradd -m b
+            mkdir /home/b/h
+            cd /src && cp -r --parents Cargo.toml LICENSE README.md assets packaging target/release/hematite /home/b/h/
+            chown -R b /home/b/h
+            su b -c "cd ~/h/packaging/arch && makepkg"
+            cp /home/b/h/packaging/arch/*.pkg.tar.zst /out/'
+          cp arch-out/*.pkg.tar.zst .
       - uses: actions/upload-artifact@v4
         with:
           name: Hematite-linux-x86_64
@@ -62,6 +72,7 @@ jobs:
             hematite-*.rpm
             hematite_*.deb
             Hematite-*.AppImage
+            hematite-*.pkg.tar.zst
 
   windows-app:
     needs: test
@@ -92,7 +103,7 @@ jobs:
         with:
           merge-multiple: true
       # the updater refuses to install a file that SHA256SUMS does not vouch for
-      - run: sha256sum *.dmg *.msi *.tar.gz *.rpm *.deb *.AppImage > SHA256SUMS
+      - run: sha256sum *.dmg *.msi *.tar.gz *.rpm *.deb *.AppImage *.pkg.tar.zst > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           # a draft: the notes get written and checked before anyone sees it
@@ -104,4 +115,5 @@ jobs:
             *.rpm
             *.deb
             *.AppImage
+            *.pkg.tar.zst
             SHA256SUMS

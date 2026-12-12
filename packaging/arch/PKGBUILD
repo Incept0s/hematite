@@ -1,0 +1,28 @@
+# Arch Linux package from a release build: run `cargo build --release`, then
+# `makepkg` in this folder writes hematite-<version>-1-x86_64.pkg.tar.zst.
+# CI builds it in an archlinux container (.github/workflows/ci.yml).
+_root=$(realpath "$startdir/../..")
+
+pkgname=hematite
+pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$_root/Cargo.toml" | head -1)
+pkgrel=1
+pkgdesc='SQL workbench for Oracle, PostgreSQL and MySQL'
+arch=(x86_64)
+url='https://github.com/Incept0s/hematite'
+license=(MIT)
+depends=(glibc libgcc)
+optdepends=('libsecret: saved passwords (secret-tool)'
+            'libaio: Oracle Instant Client'
+            'libnotify: update notifications')
+options=(!debug)
+
+package() {
+  install -Dm755 "$_root/target/release/hematite" "$pkgdir/usr/bin/hematite"
+  install -Dm644 "$_root/assets/hematite.desktop" "$pkgdir/usr/share/applications/hematite.desktop"
+  install -Dm644 "$_root/assets/hematite.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/hematite.svg"
+  for s in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "$_root/assets/hematite-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/hematite.png"
+  done
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
