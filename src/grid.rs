@@ -161,6 +161,13 @@ impl Grid {
     }
 
     /// All rows (visible columns, filtered and sorted) for export.
+    /// Visible columns and the first `limit` rows in display order, for charts.
+    pub fn visible_table(&self, limit: usize) -> Table {
+        let (cols, mut rows) = self.export_rows();
+        rows.truncate(limit);
+        Table { cols, rows }
+    }
+
     /// Visible columns and rows in display order, without deleted rows.
     fn export_rows(&self) -> (Vec<Col>, Vec<Vec<Cell>>) {
         let cols: Vec<usize> = self.visible_cols().collect();

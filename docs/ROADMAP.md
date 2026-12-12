@@ -29,11 +29,11 @@ support is an MCP server only, with no API key inside Hematite.
 - [x] Optional separate session per worksheet
 
 ## 4. Oracle tools
-- [ ] Autotrace (DISPLAY_CURSOR ALLSTATS LAST + session statistics)
-- [ ] Per-connection licensed packs setting (Diagnostics, Tuning); features
+- [x] Autotrace (DISPLAY_CURSOR ALLSTATS LAST + session statistics)
+- [x] Per-connection licensed packs setting (Diagnostics, Tuning); features
       that need them stay off until it is set
-- [ ] Real-time SQL Monitor (Tuning Pack)
-- [ ] DBA panel: sessions and locks (kill), tablespaces and storage,
+- [x] Real-time SQL Monitor (Tuning Pack)
+- [x] DBA panel: sessions and locks (kill), tablespaces and storage,
       users/roles/grants, scheduler jobs, parameters, AWR report
       (Diagnostics Pack), RMAN job status, Data Pump export/import
       (DBMS_DATAPUMP); PostgreSQL and MySQL equivalents where they exist
@@ -49,8 +49,8 @@ support is an MCP server only, with no API key inside Hematite.
       "migration" feature, without translating stored procedures
 
 ## 7. Reports, charts, notebooks
-- [ ] Data dictionary reports and saved user reports
-- [ ] Charts from result grids (bar, line, pie)
+- [x] Data dictionary reports and saved user reports
+- [x] Charts from result grids (bar, line, pie)
 - [ ] SQL notebooks: Markdown and SQL cells, results saved with the file
 
 ## 8. Integrations

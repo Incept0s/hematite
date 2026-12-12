@@ -38,6 +38,11 @@ pub struct ConnConfig {
     pub save_password: bool,
     pub color: Option<[u8; 3]>,
     pub autocommit: bool,
+    /// Oracle option packs the site is licensed for; reports that need them stay off otherwise.
+    #[serde(default)]
+    pub diagnostics_pack: bool,
+    #[serde(default)]
+    pub tuning_pack: bool,
 }
 
 impl ConnConfig {
@@ -60,6 +65,8 @@ impl ConnConfig {
             save_password: true,
             color: None,
             autocommit: dialect != Dialect::Oracle,
+            diagnostics_pack: false,
+            tuning_pack: false,
         }
     }
 

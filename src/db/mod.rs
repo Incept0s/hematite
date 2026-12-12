@@ -185,6 +185,9 @@ pub trait Db: Send {
     fn set_output(&mut self, on: bool) -> R<()>;
     fn take_output(&mut self) -> R<Vec<String>>;
     fn explain(&mut self, sql: &str) -> R<Table>;
+    /// Run the statement, read every row, and show the plan with actual row
+    /// counts and times (plus session statistics on Oracle). DML runs for real.
+    fn autotrace(&mut self, sql: &str, binds: &[(String, Option<String>)]) -> R<Table>;
     fn schemas(&mut self) -> R<Vec<String>>;
     /// Object names of one kind with a validity flag.
     fn objects(&mut self, schema: &str, kind: ObjKind) -> R<Vec<(String, bool)>>;
@@ -371,6 +374,31 @@ impl Session {
     /// Interrupt the statement that is running now.
     pub fn cancel(&self) {
         self.canceller.cancel();
+    }
+}
+
+/// Execute and read every row; returns the row count.
+pub fn drain(db: &mut dyn Db, sql: &str, binds: &[(String, Option<String>)]) -> R<u64> {
+    match db.exec(sql, binds, 1000)? {
+        Outcome::Rows { table, mut more, tag } => {
+            let mut n = table.rows.len() as u64;
+            while more {
+                let (rows, m) = db.fetch(tag, 1000)?;
+                n += rows.len() as u64;
+                more = m;
+            }
+            Ok(n)
+        }
+        Outcome::Count { n, .. } => Ok(n),
+        Outcome::Done(_) => Ok(0),
+    }
+}
+
+/// A one-column table of text lines (plans).
+pub fn lines(name: &str, text: &str) -> Table {
+    Table {
+        cols: vec![Col { name: name.into(), ty: String::new(), numeric: false }],
+        rows: text.lines().map(|l| vec![Some(l.to_string())]).collect(),
     }
 }
 

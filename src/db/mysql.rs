@@ -413,6 +413,15 @@ impl Db for My {
         Ok(Table { cols: vec![Col { name: "QUERY PLAN".into(), ty: String::new(), numeric: false }], rows })
     }
 
+    fn autotrace(&mut self, sql: &str, binds: &[(String, Option<String>)]) -> R<Table> {
+        let sql = if binds.is_empty() { sql.to_string() } else { sql::inline_binds(sql, Dialect::MySql, binds) };
+        // MySQL 8.0.18+ prints a timed tree; MariaDB has ANALYZE with a table
+        match self.query(&format!("EXPLAIN ANALYZE {sql}"), &[]) {
+            Ok(t) => Ok(lines("Autotrace", t.text(0, 0))),
+            Err(_) => self.query(&format!("ANALYZE {sql}"), &[]),
+        }
+    }
+
     fn schemas(&mut self) -> R<Vec<String>> {
         Ok(self.query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY 1", &[])?.first_col())
     }

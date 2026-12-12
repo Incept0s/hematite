@@ -275,3 +275,36 @@ fn postgres_tls() {
     let t = db.query("SELECT ssl::text FROM pg_stat_ssl WHERE pid = pg_backend_pid()", &[]).unwrap();
     assert_eq!(t.text(0, 0), "true");
 }
+
+#[test]
+#[ignore]
+fn autotrace_everywhere() {
+    let sys = ConnectParams {
+        dialect: Some(Dialect::Oracle),
+        host: "127.0.0.1".into(),
+        port: 1521,
+        service: "FREEPDB1".into(),
+        user: "system".into(),
+        password: "sysPass1".into(),
+        ..Default::default()
+    };
+    let mut ora = oracle::connect(&sys).unwrap().db;
+    let t = ora.autotrace("select * from demo.emp where deptno = :d", &[("d".into(), Some("10".into()))]).unwrap();
+    let text: Vec<String> = t.rows.iter().map(|r| r[0].clone().unwrap_or_default()).collect();
+    assert!(text.iter().any(|l| l.contains("A-Rows")), "{text:#?}");
+    let rows = t.rows.iter().find(|r| r[0].as_deref() == Some("rows processed")).unwrap();
+    assert_eq!(rows[1].as_deref(), Some("3"));
+    assert!(t.rows.iter().any(|r| r[0].as_deref() == Some("consistent gets")));
+    // without the catalog grants the message says what is missing
+    let mut scott = oracle();
+    let e = scott.autotrace("select 1 from dual", &[]).unwrap_err();
+    assert!(e.msg.contains("SELECT_CATALOG_ROLE"), "{}", e.msg);
+
+    let mut db = pg();
+    let t = db.autotrace("select $1::int + 1", &[("1".into(), Some("41".into()))]).unwrap();
+    assert!(t.text(0, 0).contains("actual time"), "{t:?}");
+
+    let mut db = my();
+    let t = db.autotrace("select count(*) from hematite_t", &[]).unwrap();
+    assert!(t.rows.iter().any(|r| r[0].as_deref().unwrap_or("").contains("actual time")), "{t:?}");
+}

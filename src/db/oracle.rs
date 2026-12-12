@@ -325,6 +325,52 @@ impl Db for Ora {
         self.query(PLAN_SQL, &[&id, &id])
     }
 
+    fn autotrace(&mut self, sql: &str, binds: &[(String, Option<String>)]) -> R<Table> {
+        // prev_sql_id read inside the statistics query is the statement just run
+        const STATS: &str = "SELECT n.name, s.value, (SELECT prev_sql_id || ' ' || prev_child_number FROM v$session \
+             WHERE sid = SYS_CONTEXT('USERENV', 'SID')) AS prev FROM v$mystat s JOIN v$statname n ON n.statistic# = s.statistic# \
+             WHERE n.name IN ('recursive calls', 'db block gets', 'consistent gets', 'physical reads', 'redo size', \
+             'bytes sent via SQL*Net to client', 'bytes received via SQL*Net from client', 'SQL*Net roundtrips to/from client', \
+             'sorts (memory)', 'sorts (disk)') ORDER BY n.statistic#";
+        let hint = |e: DbError| match e.msg.contains("ORA-00942") {
+            true => DbError::new(format!(
+                "{}\nAutotrace needs SELECT_CATALOG_ROLE, or SELECT on V$MYSTAT, V$STATNAME, V$SESSION and V$SQL_PLAN_STATISTICS_ALL.",
+                e.msg
+            )),
+            false => e,
+        };
+        self.conn.execute("ALTER SESSION SET statistics_level = ALL", &[])?;
+        let mut run = || -> R<Table> {
+            let before = self.query(STATS, &[]).map_err(hint)?;
+            let t0 = std::time::Instant::now();
+            let rows = drain(self, sql, binds)?;
+            let ms = t0.elapsed().as_millis();
+            let after = self.query(STATS, &[]).map_err(hint)?;
+            let prev = after.text(0, 2).to_string();
+            let (id, child) = prev.split_once(' ').unwrap_or((prev.as_str(), "0"));
+            let plan = self.query("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(:1, :2, 'ALLSTATS LAST'))", &[id, child]).map_err(hint)?;
+            let mut out = lines("Autotrace", &plan.first_col().join("\n"));
+            out.cols.push(Col { name: "Value".into(), ty: String::new(), numeric: true });
+            for r in &mut out.rows {
+                r.push(None);
+            }
+            out.rows.push(vec![None, None]);
+            out.rows.push(vec![Some("Statistics".into()), None]);
+            out.rows.push(vec![Some("rows processed".into()), Some(rows.to_string())]);
+            out.rows.push(vec![Some("elapsed ms".into()), Some(ms.to_string())]);
+            for r in 0..after.rows.len() {
+                let name = after.text(r, 0);
+                let was = (0..before.rows.len()).find(|&b| before.text(b, 0) == name).and_then(|b| before.text(b, 1).parse::<i64>().ok()).unwrap_or(0);
+                let now = after.text(r, 1).parse::<i64>().unwrap_or(0);
+                out.rows.push(vec![Some(name.to_string()), Some((now - was).to_string())]);
+            }
+            Ok(out)
+        };
+        let r = run();
+        let _ = self.conn.execute("ALTER SESSION SET statistics_level = TYPICAL", &[]);
+        r
+    }
+
     fn schemas(&mut self) -> R<Vec<String>> {
         Ok(self.query("SELECT username FROM all_users ORDER BY username", &[])?.first_col())
     }

@@ -59,6 +59,7 @@ pub enum Action {
     /// Create dialog for a table, view, index or sequence (index: on `table`).
     NewObject { conn: String, schema: String, kind: crate::db::ObjKind, table: Option<String> },
     AlterTable { conn: String, schema: String, table: String },
+    OpenReports(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -337,6 +338,7 @@ impl State {
 pub enum Tab {
     Sheet(Box<Worksheet>),
     Object(Box<ObjectView>),
+    Reports(Box<crate::reports::ReportsView>),
 }
 
 impl Tab {
@@ -344,6 +346,7 @@ impl Tab {
         match self {
             Tab::Sheet(w) => w.id,
             Tab::Object(o) => o.id,
+            Tab::Reports(r) => r.id,
         }
     }
 }
@@ -360,6 +363,7 @@ impl TabViewer for State {
                 w.conn.as_deref().map(|c| self.conn_name(c)).unwrap_or_else(|| "no connection".into()),
             ),
             Tab::Object(o) => (crate::tree::kind_icon(o.obj.kind), o.obj.name.clone(), false, self.conn_name(&o.conn)),
+            Tab::Reports(r) => (icon::CHART_BAR, "Reports".to_string(), false, self.conn_name(&r.conn)),
         };
         let style = self.ctx.global_style();
         let p = theme::pal(style.visuals.dark_mode);
@@ -383,6 +387,7 @@ impl TabViewer for State {
         match tab {
             Tab::Sheet(w) => w.ui(ui, self),
             Tab::Object(o) => o.ui(ui, self),
+            Tab::Reports(r) => r.ui(ui, self),
         }
     }
 
@@ -615,6 +620,16 @@ impl App {
                         }
                     };
                     self.s.ddl = Some(crate::ddl::DdlDlg::new(conn, d, schema, form));
+                }
+                Action::OpenReports(conn) => {
+                    let existing = self.dock.iter_all_tabs().find_map(|(_, t)| match t {
+                        Tab::Reports(r) if r.conn == conn => Some(r.id),
+                        _ => None,
+                    });
+                    match existing {
+                        Some(id) => self.focus_tab(id),
+                        None => self.push_tab(Tab::Reports(Box::new(crate::reports::ReportsView::new(conn)))),
+                    }
                 }
                 Action::AlterTable { conn, schema, table } => {
                     let d = self.s.dialect(&conn);
@@ -919,6 +934,7 @@ impl App {
         let Some((conn, line)) = self.dock.iter_all_tabs_mut().find(|(_, t)| Some(t.id()) == active).map(|(_, t)| match t {
             Tab::Sheet(w) => (w.conn.clone(), w.status_line()),
             Tab::Object(o) => (Some(o.conn.clone()), format!("{}.{}", o.obj.schema, o.obj.name)),
+            Tab::Reports(r) => (Some(r.conn.clone()), "Reports".to_string()),
         }) else {
             return;
         };
@@ -1071,6 +1087,14 @@ impl App {
                     ui.end_row();
                     ui.label("Login");
                     ui.checkbox(&mut d.cfg.params.external_auth, "OS or Kerberos user (sqlnet.ora), no password");
+                    ui.end_row();
+                    ui.label("Licensed");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut d.cfg.diagnostics_pack, "Diagnostics Pack");
+                        ui.checkbox(&mut d.cfg.tuning_pack, "Tuning Pack");
+                    })
+                    .response
+                    .on_hover_text("Turns on AWR, ASH and SQL Monitor reports. Only tick what your site has licensed.");
                     ui.end_row();
                     ui.label("Wallet");
                     ui.horizontal(|ui| {

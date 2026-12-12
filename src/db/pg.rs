@@ -353,6 +353,14 @@ impl Db for Pg {
         Ok(Table { cols, rows })
     }
 
+    fn autotrace(&mut self, sql: &str, binds: &[(String, Option<String>)]) -> R<Table> {
+        // through exec, so manual-commit mode wraps DML in the open transaction
+        match self.exec(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), binds, 100_000)? {
+            Outcome::Rows { table, .. } => Ok(table),
+            _ => Ok(Table::default()),
+        }
+    }
+
     fn schemas(&mut self) -> R<Vec<String>> {
         Ok(self
             .query("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY 1", &[])?

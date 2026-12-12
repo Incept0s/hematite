@@ -59,6 +59,8 @@ struct ResultTab {
     fetch_all: bool,
     edit: Option<(String, Vec<String>)>,
     save: Option<Task<Vec<String>>>,
+    /// Show the rows as a chart instead of the grid.
+    chart: Option<crate::chart::ChartKind>,
 }
 
 struct BindPrompt {
@@ -512,7 +514,7 @@ impl Worksheet {
                         grid.hidden = 1;
                         grid.edits = Some(Default::default());
                     }
-                    self.results.push(ResultTab { grid, sql: first, full: item.sql.clone(), start: item.start, fetch: None, fetch_all: false, edit, save: None });
+                    self.results.push(ResultTab { grid, sql: first, full: item.sql.clone(), start: item.start, fetch: None, fetch_all: false, edit, save: None, chart: None });
                     self.active_result = self.results.len() - 1;
                     self.pane = Pane::Results;
                 }
@@ -566,16 +568,22 @@ impl Worksheet {
         }
     }
 
-    fn explain(&mut self, st: &mut State) {
+    /// Explain plan, or with `trace` run it for real and show actual rows,
+    /// times and session statistics (autotrace).
+    fn explain(&mut self, st: &mut State, trace: bool) {
         let Some(conn) = self.conn.clone() else { return };
         let d = self.dialect(st);
         let Some(target) = self.target(d, false).into_iter().next() else { return };
         let sql = target.text(&self.editor.text).to_string();
+        // binds take the values given last time
+        let binds: Vec<(String, Option<String>)> =
+            sql::binds(&sql, d).into_iter().map(|n| (n.clone(), self.bind_values.get(&n.to_uppercase()).cloned().flatten())).collect();
         let ctx = st.ctx.clone();
         match st.main(&conn) {
             Some(s) => {
-                self.plan_task = Some((target.start, s.run(&ctx, move |db| db.explain(&sql))));
-                self.last = "Explaining…".into();
+                let task = if trace { s.run(&ctx, move |db| db.autotrace(&sql, &binds)) } else { s.run(&ctx, move |db| db.explain(&sql)) };
+                self.plan_task = Some((target.start, task));
+                self.last = if trace { "Tracing…".into() } else { "Explaining…".into() };
             }
             None => st.connect(&conn),
         }
@@ -681,8 +689,11 @@ impl Worksheet {
         } else if pressed(Modifiers::COMMAND, Key::Enter) {
             self.start_run(st, false);
         }
+        if pressed(Modifiers::NONE, Key::F6) {
+            self.explain(st, true);
+        }
         if pressed(Modifiers::NONE, Key::F10) || pressed(Modifiers::COMMAND, Key::E) {
-            self.explain(st);
+            self.explain(st, false);
         }
         if pressed(Modifiers::NONE, Key::F11) {
             self.end_tx(st, true);
@@ -854,7 +865,14 @@ impl Worksheet {
                 self.start_run(st, true);
             }
             if ui.add_enabled(!running, egui::Button::new(format!("{}  Explain", icon::TREE_STRUCTURE))).on_hover_text("Explain plan (F10)").clicked() {
-                self.explain(st);
+                self.explain(st, false);
+            }
+            if ui
+                .add_enabled(!running, egui::Button::new(icon::GAUGE))
+                .on_hover_text("Autotrace (F6): run the statement, then show the plan with actual rows and times. DML really runs.")
+                .clicked()
+            {
+                self.explain(st, true);
             }
             if running {
                 if ui.button(format!("{}  Cancel", icon::STOP)).on_hover_text("Interrupt the running statement").clicked() {
@@ -947,6 +965,14 @@ impl Worksheet {
                         if ui.button(icon::EXPORT).on_hover_text("Export").clicked() {
                             self.export = Some((self.active_result, ExportDlg::default()));
                         }
+                        if ui.add(egui::Button::selectable(rt.chart.is_some(), icon::CHART_BAR)).on_hover_text("Chart: first column as labels, numeric columns as series").clicked() {
+                            rt.chart = if rt.chart.is_some() { None } else { Some(Default::default()) };
+                        }
+                        if let Some(kind) = rt.chart.as_mut() {
+                            for k in crate::chart::ChartKind::ALL.iter().rev() {
+                                ui.selectable_value(kind, *k, k.label());
+                            }
+                        }
                         if rt.grid.more && ui.add_enabled(rt.fetch.is_none(), egui::Button::new("Fetch all")).clicked() {
                             rt.fetch_all = true;
                             if let Some(s) = self.conn.as_deref().and_then(|c| st.main(c)) {
@@ -1002,6 +1028,10 @@ impl Worksheet {
                     });
                 }
                 match self.results.get_mut(self.active_result) {
+                    Some(rt) if rt.chart.is_some() => {
+                        let t = rt.grid.visible_table(1000);
+                        crate::chart::show(ui, &format!("chart{}", self.id), &t, rt.chart.unwrap_or_default());
+                    }
                     Some(rt) => match rt.grid.show(ui, &null, font - 1.0) {
                         Some(grid::Action::FetchMore) => {
                             if rt.fetch.is_none()

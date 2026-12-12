@@ -236,6 +236,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
                     st.live(&id).tree.invalidate();
                     st.live(&id).names = None;
                 }
+                if ui.button(format!("{}  Reports", icon::CHART_BAR)).clicked() {
+                    st.actions.push(Action::OpenReports(id.clone()));
+                }
                 if ui.button(format!("{}  Disconnect", icon::PLUG)).clicked() {
                     st.actions.push(Action::Disconnect(id.clone()));
                 }

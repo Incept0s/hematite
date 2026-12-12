@@ -1,4 +1,5 @@
 mod app;
+mod chart;
 mod db;
 mod ddl;
 mod editor;
@@ -6,6 +7,7 @@ mod export;
 mod grid;
 mod import;
 mod objview;
+mod reports;
 mod sql;
 mod store;
 mod theme;
