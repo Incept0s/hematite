@@ -1,0 +1,442 @@
+//! Connections sidebar: connections, object types, objects and columns,
+//! loaded lazily on the browsing session.
+
+use crate::app::{Action, Confirm, State};
+use crate::db::{InfoTab, ObjKind, ObjRef, Table, Task};
+use crate::sql::{self, Dialect};
+use crate::theme;
+use egui::{Color32, Id, RichText, Sense};
+use egui_phosphor::regular as icon;
+use std::collections::HashMap;
+
+pub enum Load<T> {
+    Loading(Task<T>),
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Load<T> {
+    fn poll(&mut self) {
+        if let Load::Loading(t) = self
+            && let Some(r) = t.poll()
+        {
+            *self = match r {
+                Ok(v) => Load::Ready(v),
+                Err(e) => Load::Failed(e.msg),
+            };
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ConnTree {
+    schemas: Option<Load<Vec<String>>>,
+    objects: HashMap<(String, ObjKind), Load<Vec<(String, bool)>>>,
+    columns: HashMap<(String, String), Load<Table>>,
+    /// Statements run from the tree (drop, compile) and what to reload after.
+    pub pending: Vec<(Task<()>, Option<(String, ObjKind)>)>,
+}
+
+impl ConnTree {
+    /// Poll loads; returns error messages of finished statements.
+    pub fn poll(&mut self) -> Vec<String> {
+        if let Some(s) = self.schemas.as_mut() {
+            s.poll();
+        }
+        self.objects.values_mut().for_each(Load::poll);
+        self.columns.values_mut().for_each(Load::poll);
+        let mut errors = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if let Some(r) = self.pending[i].0.poll() {
+                let (_, refresh) = self.pending.remove(i);
+                if let Err(e) = r {
+                    errors.push(e.msg);
+                }
+                if let Some(key) = refresh {
+                    self.objects.remove(&key);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        errors
+    }
+
+    pub fn invalidate(&mut self) {
+        self.objects.clear();
+        self.columns.clear();
+        self.schemas = None;
+    }
+}
+
+pub fn kind_icon(kind: ObjKind) -> &'static str {
+    match kind {
+        ObjKind::Table => icon::TABLE,
+        ObjKind::View => icon::EYE,
+        ObjKind::MView => icon::STACK,
+        ObjKind::Index => icon::LIST_NUMBERS,
+        ObjKind::Sequence => icon::HASH,
+        ObjKind::Synonym => icon::LINK,
+        ObjKind::Procedure => icon::CODE,
+        ObjKind::Function => icon::FUNCTION,
+        ObjKind::Package => icon::PACKAGE,
+        ObjKind::Trigger => icon::LIGHTNING,
+        ObjKind::Type => icon::SHAPES,
+        ObjKind::DbLink => icon::GLOBE,
+    }
+}
+
+fn kinds(d: Dialect) -> &'static [ObjKind] {
+    use ObjKind::*;
+    match d {
+        Dialect::Oracle => &[Table, View, MView, Index, Sequence, Synonym, Procedure, Function, Package, Trigger, Type, DbLink],
+        Dialect::Postgres => &[Table, View, MView, Index, Sequence, Function, Procedure, Trigger, Type],
+        Dialect::MySql => &[Table, View, Index, Procedure, Function, Trigger],
+    }
+}
+
+/// One full-width tree row. A click selects it; on rows with `toggle_on_click`
+/// it also expands or collapses, otherwise only the caret does.
+#[allow(clippy::too_many_arguments)]
+fn row(
+    ui: &mut egui::Ui,
+    id: Id,
+    depth: usize,
+    expandable: bool,
+    toggle_on_click: bool,
+    glyph: &str,
+    color: Color32,
+    text: &str,
+    sub: &str,
+) -> (egui::Response, bool) {
+    let sel_key = Id::unique("tree_selected");
+    let mut open = ui.data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
+    let indent = rect.left() + 6.0 + depth as f32 * 16.0;
+    let caret_hit = egui::Rect::from_min_max(egui::pos2(indent - 4.0, rect.top()), egui::pos2(indent + 16.0, rect.bottom()));
+    if resp.clicked() || resp.secondary_clicked() {
+        ui.data_mut(|d| d.insert_temp(sel_key, id));
+        let on_caret = resp.interact_pointer_pos().is_some_and(|p| caret_hit.contains(p));
+        if expandable && resp.clicked() && (toggle_on_click || on_caret) {
+            open = !open;
+            ui.data_mut(|d| d.insert_persisted(id, open));
+        }
+    }
+    if !ui.is_rect_visible(rect) {
+        return (resp, open);
+    }
+    let p = theme::of(ui);
+    let selected = ui.data(|d| d.get_temp::<Id>(sel_key)) == Some(id);
+    if selected {
+        ui.painter().rect_filled(rect, 6.0, p.cell_sel);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    if resp.has_focus() && !selected {
+        ui.painter().rect_stroke(rect.shrink(0.5), 6.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+    }
+    let painter = ui.painter_at(rect);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let cy = rect.center().y;
+    if expandable {
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        painter.text(egui::pos2(indent, cy), egui::Align2::LEFT_CENTER, caret, font.clone(), p.muted);
+    }
+    let x = indent + 16.0;
+    painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, glyph, font.clone(), color);
+    let r = painter.text(egui::pos2(x + 22.0, cy), egui::Align2::LEFT_CENTER, text, font.clone(), fg);
+    if !sub.is_empty() {
+        let small = egui::FontId::proportional(font.size * 0.86);
+        painter.text(egui::pos2(r.right() + 8.0, cy), egui::Align2::LEFT_CENTER, sub, small, p.muted);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, text));
+    (resp, open)
+}
+
+fn message(ui: &mut egui::Ui, depth: usize, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0 + depth as f32 * 16.0 + 38.0);
+        ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+    });
+}
+
+fn spinner_row(ui: &mut egui::Ui, depth: usize) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0 + depth as f32 * 16.0 + 38.0);
+        ui.spinner();
+    });
+}
+
+fn drop_sql(d: Dialect, obj: &ObjRef) -> String {
+    let schema = sql::ident(&obj.schema, d);
+    match (d, obj.kind) {
+        (Dialect::Postgres, ObjKind::Function | ObjKind::Procedure) => {
+            format!("DROP {} {schema}.{}", obj.kind.oracle(), obj.name)
+        }
+        (Dialect::Postgres, ObjKind::Trigger) => {
+            let (tg, table) = obj.name.split_once(" ON ").unwrap_or((&obj.name, ""));
+            format!("DROP TRIGGER {} ON {schema}.{}", sql::ident(tg, d), sql::ident(table, d))
+        }
+        (Dialect::MySql, ObjKind::Index) => {
+            let (idx, table) = obj.name.split_once(" ON ").unwrap_or((&obj.name, ""));
+            format!("DROP INDEX {} ON {schema}.{}", sql::ident(idx, d), sql::ident(table, d))
+        }
+        (Dialect::Oracle, ObjKind::DbLink) => format!("DROP DATABASE LINK {}", obj.name),
+        _ => format!("DROP {} {}", obj.kind.oracle(), sql::qualified(&obj.schema, &obj.name, d)),
+    }
+}
+
+/// Render the tree. Returns `Some(id)` when a connection should be edited
+/// (`Some(None)` for a new one).
+pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<String>> {
+    let mut edit = None;
+    let conns: Vec<(String, String, String, Option<[u8; 3]>, Dialect)> =
+        st.store.conns.iter().map(|c| (c.id.clone(), c.name.clone(), c.summary(), c.color, c.dialect())).collect();
+    let p = theme::of(ui);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let needle = filter.to_lowercase();
+    for (id, name, summary, color, d) in conns {
+        let connected = st.main(&id).is_some();
+        let connecting = st.is_connecting(&id);
+        let glyph = if connected { icon::PLUGS_CONNECTED } else { icon::PLUG };
+        let gcolor = match color {
+            Some(c) => Color32::from_rgb(c[0], c[1], c[2]),
+            None if connected => p.ok,
+            None => p.muted,
+        };
+        let rid = Id::unique(("conn", &id));
+        if !connected && !connecting && !st.awaiting_password(&id) && st.conns.get(&id).is_none_or(|l| l.error.is_none()) {
+            // a node left open in an earlier run has nothing to show until connected
+            ui.data_mut(|dm| dm.insert_persisted(rid, false));
+        }
+        let (resp, open) = row(ui, rid, 0, true, true, glyph, gcolor, &name, if connected { "" } else { &summary });
+        let resp = resp.on_hover_text(format!("{summary}\n{}", if connected { "Connected" } else { "Not connected" }));
+        if resp.clicked() && open && !connected && !connecting {
+            st.live(&id).then.push(Action::EnsureSheet(id.clone()));
+            st.connect(&id);
+        }
+        if resp.double_clicked() {
+            ui.data_mut(|dm| dm.insert_persisted(rid, true));
+            st.live(&id).then.push(Action::NewSheet { conn: Some(id.clone()), text: String::new(), path: None });
+            if connected {
+                let then = std::mem::take(&mut st.live(&id).then);
+                st.actions.extend(then);
+            } else {
+                st.connect(&id);
+            }
+        }
+        resp.context_menu(|ui| {
+            if connected {
+                if ui.button(format!("{}  New worksheet", icon::FILE_SQL)).clicked() {
+                    st.actions.push(Action::NewSheet { conn: Some(id.clone()), text: String::new(), path: None });
+                }
+                if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
+                    st.live(&id).tree.invalidate();
+                    st.live(&id).names = None;
+                }
+                if ui.button(format!("{}  Disconnect", icon::PLUG)).clicked() {
+                    st.actions.push(Action::Disconnect(id.clone()));
+                }
+            } else if ui.button(format!("{}  Connect", icon::PLUGS_CONNECTED)).clicked() {
+                st.connect(&id);
+            }
+            ui.separator();
+            if ui.button(format!("{}  Edit…", icon::PENCIL_SIMPLE)).clicked() {
+                edit = Some(Some(id.clone()));
+            }
+            if ui.button(format!("{}  Duplicate", icon::COPY)).clicked()
+                && let Some(c) = st.store.conn(&id).cloned()
+            {
+                let mut c2 = c;
+                c2.id = crate::store::new_id();
+                c2.name = format!("{} copy", c2.name);
+                st.store.conns.push(c2);
+                let _ = st.store.save_conns();
+            }
+            if ui.button(format!("{}  Delete…", icon::TRASH)).clicked() {
+                st.confirm = Some(Confirm {
+                    title: "Delete connection?".into(),
+                    text: format!("\"{name}\" and its saved password are removed. The database itself is not touched."),
+                    buttons: vec![("Delete".into(), Action::DeleteConn(id.clone()), true)],
+                });
+            }
+        });
+        if !open {
+            continue;
+        }
+        if connecting {
+            spinner_row(ui, 1);
+            continue;
+        }
+        if !connected {
+            if let Some(e) = st.conns.get(&id).and_then(|l| l.error.clone()) {
+                message(ui, 1, &e, p.err);
+                ui.horizontal(|ui| {
+                    ui.add_space(54.0);
+                    if ui.button("Retry").clicked() {
+                        st.connect(&id);
+                    }
+                    if ui.button("Edit…").clicked() {
+                        edit = Some(Some(id.clone()));
+                    }
+                });
+            }
+            continue;
+        }
+        let schema = st.main(&id).map(|s| s.schema.clone()).unwrap_or_default();
+        schema_body(ui, st, &id, &schema, 1, d, &needle);
+        let others = if d == Dialect::Oracle { "Other Users" } else { "Schemas" };
+        let oid = Id::unique(("others", &id));
+        let (_, oopen) = row(ui, oid, 1, true, true, icon::USERS, p.muted, others, "");
+        if oopen {
+            let ctx = st.ctx.clone();
+            if st.conns.get(&id).is_some_and(|l| l.tree.schemas.is_none())
+                && let Some(t) = st.meta(&id).map(|s| s.run(&ctx, |db| db.schemas()))
+            {
+                st.live(&id).tree.schemas = Some(Load::Loading(t));
+            }
+            let list = match st.conns.get(&id).and_then(|l| l.tree.schemas.as_ref()) {
+                Some(Load::Ready(v)) => Ok(v.clone()),
+                Some(Load::Failed(e)) => Err(e.clone()),
+                _ => Err(String::new()),
+            };
+            match list {
+                Ok(v) => {
+                    for s in v.into_iter().filter(|s| *s != schema) {
+                        let sid = Id::unique(("schema", &id, &s));
+                        let (_, sopen) = row(ui, sid, 2, true, true, icon::USER, p.muted, &s, "");
+                        if sopen {
+                            schema_body(ui, st, &id, &s, 3, d, &needle);
+                        }
+                    }
+                }
+                Err(e) if e.is_empty() => spinner_row(ui, 2),
+                Err(e) => message(ui, 2, &e, p.err),
+            }
+        }
+    }
+    edit
+}
+
+fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, depth: usize, d: Dialect, needle: &str) {
+    let p = theme::of(ui);
+    let ctx = st.ctx.clone();
+    for &kind in kinds(d) {
+        let key = (schema.to_string(), kind);
+        let count = match st.conns.get(conn).and_then(|l| l.tree.objects.get(&key)) {
+            Some(Load::Ready(v)) if needle.is_empty() => format!("{}", v.len()),
+            Some(Load::Ready(v)) => format!("{}", v.iter().filter(|(n, _)| n.to_lowercase().contains(needle)).count()),
+            _ => String::new(),
+        };
+        let kid = Id::unique(("kind", conn, schema, kind));
+        let (resp, open) = row(ui, kid, depth, true, true, kind_icon(kind), p.muted, kind.plural(), &count);
+        resp.context_menu(|ui| {
+            if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
+                st.live(conn).tree.objects.remove(&key);
+                ui.close();
+            }
+        });
+        if !open {
+            continue;
+        }
+        if st.conns.get(conn).is_some_and(|l| !l.tree.objects.contains_key(&key)) {
+            let s2 = schema.to_string();
+            if let Some(t) = st.meta(conn).map(|s| s.run(&ctx, move |db| db.objects(&s2, kind))) {
+                st.live(conn).tree.objects.insert(key.clone(), Load::Loading(t));
+            }
+        }
+        let list = match st.conns.get(conn).and_then(|l| l.tree.objects.get(&key)) {
+            Some(Load::Ready(v)) => Ok(v.iter().filter(|(n, _)| needle.is_empty() || n.to_lowercase().contains(needle)).cloned().collect::<Vec<_>>()),
+            Some(Load::Failed(e)) => Err(e.clone()),
+            _ => Err(String::new()),
+        };
+        match list {
+            Ok(items) if items.is_empty() => message(ui, depth + 1, if needle.is_empty() { "None" } else { "No match" }, p.muted),
+            Ok(items) => {
+                const CAP: usize = 1000;
+                for (name, valid) in items.iter().take(CAP) {
+                    object_row(ui, st, conn, schema, kind, name, *valid, depth + 1, d);
+                }
+                if items.len() > CAP {
+                    message(ui, depth + 1, &format!("{} more; type in the filter to narrow the list.", items.len() - CAP), p.muted);
+                }
+            }
+            Err(e) if e.is_empty() => spinner_row(ui, depth + 1),
+            Err(e) => message(ui, depth + 1, &e, p.err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind: ObjKind, name: &str, valid: bool, depth: usize, d: Dialect) {
+    let p = theme::of(ui);
+    let obj = ObjRef { kind, schema: schema.to_string(), name: name.to_string() };
+    let expandable = matches!(kind, ObjKind::Table | ObjKind::View | ObjKind::MView);
+    let oid = Id::unique(("obj", conn, schema, kind, name));
+    let (glyph, color) = if valid { (kind_icon(kind), p.muted) } else { (icon::WARNING_CIRCLE, p.err) };
+    let (resp, open) = row(ui, oid, depth, expandable, false, glyph, color, name, if valid { "" } else { "invalid" });
+    if resp.double_clicked() {
+        st.actions.push(Action::OpenObject { conn: conn.to_string(), obj: obj.clone() });
+    }
+    let q = sql::qualified(schema, name, d);
+    resp.context_menu(|ui| {
+        if ui.button(format!("{}  Open", icon::ARROW_SQUARE_OUT)).clicked() {
+            st.actions.push(Action::OpenObject { conn: conn.to_string(), obj: obj.clone() });
+        }
+        if kind.has_data() && ui.button(format!("{}  Query in worksheet", icon::FILE_SQL)).clicked() {
+            st.actions.push(Action::NewSheet { conn: Some(conn.to_string()), text: format!("SELECT * FROM {q};\n"), path: None });
+        }
+        if ui.button(format!("{}  Copy name", icon::COPY)).clicked() {
+            ui.ctx().copy_text(name.to_string());
+        }
+        if ui.button(format!("{}  Copy qualified name", icon::COPY)).clicked() {
+            ui.ctx().copy_text(q.clone());
+        }
+        if d == Dialect::Oracle && kind.is_code(d) && ui.button(format!("{}  Compile", icon::GEAR)).clicked() {
+            let what = if kind == ObjKind::Package { "PACKAGE".to_string() } else { kind.oracle().to_string() };
+            st.actions.push(Action::RunSql { conn: conn.to_string(), sql: format!("ALTER {what} {q} COMPILE"), refresh: Some((schema.to_string(), kind)) });
+        }
+        ui.separator();
+        if ui.button(RichText::new(format!("{}  Drop…", icon::TRASH)).color(p.err)).clicked() {
+            let stmt = drop_sql(d, &obj);
+            st.confirm = Some(Confirm {
+                title: format!("Drop {}?", kind.oracle().to_lowercase()),
+                text: format!("This runs\n\n{stmt}\n\nand cannot be undone."),
+                buttons: vec![("Drop".into(), Action::RunSql { conn: conn.to_string(), sql: stmt, refresh: Some((schema.to_string(), kind)) }, true)],
+            });
+        }
+    });
+    if !open || !expandable {
+        return;
+    }
+    let ctx = st.ctx.clone();
+    let key = (schema.to_string(), name.to_string());
+    if st.conns.get(conn).is_some_and(|l| !l.tree.columns.contains_key(&key)) {
+        let o = ObjRef { kind: ObjKind::Table, ..obj.clone() };
+        if let Some(t) = st.meta(conn).map(|s| s.run(&ctx, move |db| db.info(&o, InfoTab::Columns))) {
+            st.live(conn).tree.columns.insert(key.clone(), Load::Loading(t));
+        }
+    }
+    let cols = match st.conns.get(conn).and_then(|l| l.tree.columns.get(&key)) {
+        Some(Load::Ready(t)) => Ok((0..t.rows.len()).map(|r| (t.text(r, 0).to_string(), t.text(r, 1).to_string(), t.text(r, 4) == "PK")).collect::<Vec<_>>()),
+        Some(Load::Failed(e)) => Err(e.clone()),
+        _ => Err(String::new()),
+    };
+    match cols {
+        Ok(cols) => {
+            for (c, ty, pk) in cols {
+                let glyph = if pk { icon::KEY } else { icon::COLUMNS };
+                let (r, _) = row(ui, Id::unique(("col", conn, schema, name, &c)), depth + 1, false, false, glyph, p.muted, &c, &ty);
+                r.context_menu(|ui| {
+                    if ui.button(format!("{}  Copy name", icon::COPY)).clicked() {
+                        ui.ctx().copy_text(c.clone());
+                    }
+                });
+            }
+        }
+        Err(e) if e.is_empty() => spinner_row(ui, depth + 1),
+        Err(e) => message(ui, depth + 1, &e, p.err),
+    }
+}

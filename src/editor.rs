@@ -1,0 +1,658 @@
+//! SQL editor: syntax colouring, line numbers, auto-indent, block indent,
+//! comment toggling, case cycling, find/replace and a completion popup.
+
+use crate::sql::{self, Dialect, Tok};
+use crate::theme;
+use egui::cache::{ComputerMut, FrameCache};
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+use egui::{Color32, Id, Key, Modifiers, RichText};
+use egui_phosphor::regular as icon;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompKind {
+    Keyword,
+    Object,
+    Column,
+    Function,
+    Loading,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompItem {
+    pub text: String,
+    pub kind: CompKind,
+}
+
+pub struct Completion {
+    pub items: Vec<CompItem>,
+    pub sel: usize,
+}
+
+/// What the editor wants completed: the word being typed and what precedes a dot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompRequest {
+    pub qualifier: Option<String>,
+    pub prefix: String,
+}
+
+#[derive(Default)]
+pub struct Find {
+    pub query: String,
+    pub replace: String,
+    pub case: bool,
+    pub with_replace: bool,
+    focus: bool,
+    status: String,
+}
+
+pub struct Editor {
+    pub id: Id,
+    pub text: String,
+    /// Selection as char indices (start, end); equal when nothing is selected.
+    pub sel: (usize, usize),
+    pub error_line: Option<usize>,
+    pub find: Option<Find>,
+    pub completion: Option<Completion>,
+    set_sel: Option<(usize, usize)>,
+    scroll_to: Option<usize>,
+    /// Focus on the next frame: a widget clicked this frame takes focus after us.
+    want_focus: bool,
+}
+
+#[derive(Default)]
+pub struct EditorOut {
+    pub changed: bool,
+    pub complete: Option<CompRequest>,
+}
+
+pub fn byte_of(s: &str, ch: usize) -> usize {
+    s.char_indices().nth(ch).map_or(s.len(), |(b, _)| b)
+}
+
+pub fn char_of(s: &str, byte: usize) -> usize {
+    s[..byte.min(s.len())].chars().count()
+}
+
+fn keywords() -> &'static (HashSet<&'static str>, HashSet<&'static str>) {
+    static SETS: OnceLock<(HashSet<&'static str>, HashSet<&'static str>)> = OnceLock::new();
+    SETS.get_or_init(|| (sql::KEYWORDS.iter().copied().collect(), sql::FUNCTIONS.iter().copied().collect()))
+}
+
+#[derive(Default)]
+struct Highlighter;
+
+impl ComputerMut<(&str, Dialect, bool, u32, Color32), LayoutJob> for Highlighter {
+    fn compute(&mut self, (text, d, dark, size, fg): (&str, Dialect, bool, u32, Color32)) -> LayoutJob {
+        let p = theme::pal(dark);
+        let font = theme::mono(f32::from_bits(size));
+        let (kw, func) = keywords();
+        let mut job = LayoutJob::default();
+        for t in sql::tokenize(text, d) {
+            let s = &text[t.start..t.end];
+            let mut fmt = TextFormat { font_id: font.clone(), color: fg, line_height: Some(font.size * 1.45), ..Default::default() };
+            match t.kind {
+                Tok::Comment => {
+                    fmt.color = p.comment;
+                    fmt.italics = true;
+                }
+                Tok::Str => fmt.color = p.string,
+                Tok::Number => fmt.color = p.number,
+                Tok::Bind => fmt.color = p.bind,
+                Tok::Word => {
+                    let up = s.to_uppercase();
+                    if kw.contains(up.as_str()) {
+                        fmt.color = p.keyword;
+                    } else if func.contains(up.as_str()) {
+                        fmt.color = p.function;
+                    }
+                }
+                _ => {}
+            }
+            job.append(s, 0.0, fmt);
+        }
+        job
+    }
+}
+
+fn highlighted(ctx: &egui::Context, text: &str, d: Dialect, dark: bool, size: f32, fg: Color32) -> LayoutJob {
+    type Cache = FrameCache<LayoutJob, Highlighter>;
+    ctx.memory_mut(|m| m.caches.cache::<Cache>().get((text, d, dark, size.to_bits(), fg)).clone())
+}
+
+fn line_start(s: &str, byte: usize) -> usize {
+    s[..byte].rfind('\n').map_or(0, |p| p + 1)
+}
+
+fn line_end(s: &str, byte: usize) -> usize {
+    s[byte..].find('\n').map_or(s.len(), |p| byte + p)
+}
+
+impl Editor {
+    pub fn new(id: Id, text: String) -> Editor {
+        Editor { id, text, sel: (0, 0), error_line: None, find: None, completion: None, set_sel: None, scroll_to: None, want_focus: false }
+    }
+
+    pub fn cursor_byte(&self) -> usize {
+        byte_of(&self.text, self.sel.1)
+    }
+
+    /// Selected byte range, if anything is selected.
+    pub fn selection_bytes(&self) -> Option<(usize, usize)> {
+        let (a, b) = (self.sel.0.min(self.sel.1), self.sel.0.max(self.sel.1));
+        (a != b).then(|| (byte_of(&self.text, a), byte_of(&self.text, b)))
+    }
+
+    pub fn select_bytes(&mut self, a: usize, b: usize) {
+        let (a, b) = (char_of(&self.text, a), char_of(&self.text, b));
+        self.set_sel = Some((a, b));
+        self.sel = (a, b);
+        self.scroll_to = Some(b);
+    }
+
+    pub fn focus(&mut self) {
+        self.want_focus = true;
+    }
+
+    /// Replace a byte range and put the cursor (as byte offset) somewhere.
+    pub fn replace_bytes(&mut self, a: usize, b: usize, with: &str, sel_a: usize, sel_b: usize) {
+        self.text.replace_range(a..b, with);
+        self.select_bytes(sel_a, sel_b);
+    }
+
+    pub fn insert_at_cursor(&mut self, s: &str) {
+        let (a, b) = self.selection_bytes().unwrap_or((self.cursor_byte(), self.cursor_byte()));
+        self.replace_bytes(a, b, s, a + s.len(), a + s.len());
+    }
+
+    /// Line range (bytes) covered by the selection or cursor.
+    fn selected_lines(&self) -> (usize, usize) {
+        let (a, b) = self.selection_bytes().unwrap_or((self.cursor_byte(), self.cursor_byte()));
+        // a selection ending at a line start does not include that line
+        let b = if b > a && self.text[..b].ends_with('\n') { b - 1 } else { b };
+        (line_start(&self.text, a), line_end(&self.text, b))
+    }
+
+    fn map_lines(&mut self, f: impl Fn(&str) -> String) {
+        let (a, b) = self.selected_lines();
+        let had_sel = self.selection_bytes().is_some();
+        let new: String = self.text[a..b].split('\n').map(&f).collect::<Vec<_>>().join("\n");
+        let end = a + new.len();
+        self.text.replace_range(a..b, &new);
+        if had_sel {
+            self.select_bytes(a, end);
+        } else {
+            let c = end.min(line_end(&self.text, a));
+            self.select_bytes(c, c);
+        }
+    }
+
+    pub fn toggle_comment(&mut self) {
+        let (a, b) = self.selected_lines();
+        let lines: Vec<&str> = self.text[a..b].split('\n').collect();
+        let all = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with("--"));
+        let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+        self.map_lines(|l| {
+            if l.trim().is_empty() {
+                l.to_string()
+            } else if all {
+                let pos = l.find("--").unwrap();
+                let rest = &l[pos + 2..];
+                format!("{}{}", &l[..pos], rest.strip_prefix(' ').unwrap_or(rest))
+            } else {
+                format!("{}-- {}", &l[..indent], &l[indent..])
+            }
+        });
+    }
+
+    fn indent(&mut self, out: bool) {
+        self.map_lines(|l| {
+            if out {
+                let n = l.len() - l.trim_start_matches(' ').len();
+                l[n.min(4)..].to_string()
+            } else if l.is_empty() {
+                l.to_string()
+            } else {
+                format!("    {l}")
+            }
+        });
+    }
+
+    fn cycle_case(&mut self) {
+        let Some((a, b)) = self.selection_bytes() else { return };
+        let s = &self.text[a..b];
+        let new = if s == s.to_uppercase() && s != s.to_lowercase() {
+            s.to_lowercase()
+        } else if s == s.to_lowercase() {
+            let mut out = String::with_capacity(s.len());
+            let mut start = true;
+            for c in s.chars() {
+                out.extend(if start { c.to_uppercase().collect::<Vec<_>>() } else { vec![c] });
+                start = !c.is_alphanumeric();
+            }
+            out
+        } else {
+            s.to_uppercase()
+        };
+        let end = a + new.len();
+        self.replace_bytes(a, b, &new, a, end);
+    }
+
+    fn newline_indent(&mut self) {
+        let at = self.selection_bytes().map_or(self.cursor_byte(), |(a, _)| a);
+        let ls = line_start(&self.text, at);
+        let indent: String = self.text[ls..at].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        self.insert_at_cursor(&format!("\n{indent}"));
+    }
+
+    /// Word before the cursor and the identifier before a preceding dot.
+    pub fn completion_context(&self) -> (CompRequest, usize) {
+        let cur = self.cursor_byte();
+        let before = &self.text[..cur];
+        let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '#' || c == '"';
+        let start = before.rfind(|c: char| !is_id(c)).map_or(0, |p| p + before[p..].chars().next().unwrap().len_utf8());
+        let prefix = before[start..].trim_matches('"').to_string();
+        let qualifier = before[..start].strip_suffix('.').map(|q| {
+            let qs = q.rfind(|c: char| !is_id(c)).map_or(0, |p| p + q[p..].chars().next().unwrap().len_utf8());
+            q[qs..].trim_matches('"').to_string()
+        });
+        (CompRequest { qualifier: qualifier.filter(|q| !q.is_empty()), prefix }, start)
+    }
+
+    fn accept_completion(&mut self) {
+        let Some(c) = self.completion.take() else { return };
+        let Some(item) = c.items.get(c.sel).filter(|i| i.kind != CompKind::Loading) else { return };
+        let (req, start) = self.completion_context();
+        let lower = !req.prefix.is_empty() && req.prefix == req.prefix.to_lowercase();
+        let text = if lower && item.text == item.text.to_uppercase() { item.text.to_lowercase() } else { item.text.clone() };
+        let cur = self.cursor_byte();
+        self.replace_bytes(start, cur, &text, start + text.len(), start + text.len());
+    }
+
+    fn find_next(&mut self, forward: bool) {
+        let (sa, sb) = self.selection_bytes().unwrap_or((self.cursor_byte(), self.cursor_byte()));
+        let Some(f) = self.find.as_mut() else { return };
+        if f.query.is_empty() {
+            f.status.clear();
+            return;
+        }
+        let (hay, needle) = if f.case || self.text.to_lowercase().len() != self.text.len() {
+            (self.text.clone(), f.query.clone())
+        } else {
+            (self.text.to_lowercase(), f.query.to_lowercase())
+        };
+        let matches: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
+        if matches.is_empty() {
+            f.status = "No matches".into();
+            return;
+        }
+        let idx = if forward {
+            matches.iter().position(|&m| m >= sb).or_else(|| matches.iter().position(|&m| m > sa)).unwrap_or(0)
+        } else {
+            matches.iter().rposition(|&m| m < sa).unwrap_or(matches.len() - 1)
+        };
+        f.status = format!("{} of {}", idx + 1, matches.len());
+        let (m, len) = (matches[idx], needle.len());
+        self.select_bytes(m, m + len);
+    }
+
+    fn replace_one(&mut self) {
+        let Some(f) = self.find.as_ref() else { return };
+        let (q, r, case) = (f.query.clone(), f.replace.clone(), f.case);
+        if let Some((a, b)) = self.selection_bytes() {
+            let s = &self.text[a..b];
+            if s == q || (!case && s.to_lowercase() == q.to_lowercase()) {
+                self.replace_bytes(a, b, &r, a + r.len(), a + r.len());
+            }
+        }
+        self.find_next(true);
+    }
+
+    fn replace_all(&mut self) {
+        let Some(f) = self.find.as_mut() else { return };
+        if f.query.is_empty() {
+            return;
+        }
+        let n = if f.case {
+            let n = self.text.matches(&f.query).count();
+            self.text = self.text.replace(&f.query, &f.replace);
+            n
+        } else {
+            let lower = self.text.to_lowercase();
+            let q = f.query.to_lowercase();
+            if lower.len() != self.text.len() {
+                0
+            } else {
+                let mut out = String::with_capacity(self.text.len());
+                let mut last = 0;
+                let mut n = 0;
+                for (i, _) in lower.match_indices(&q) {
+                    out.push_str(&self.text[last..i]);
+                    out.push_str(&f.replace);
+                    last = i + q.len();
+                    n += 1;
+                }
+                out.push_str(&self.text[last..]);
+                self.text = out;
+                n
+            }
+        };
+        f.status = format!("Replaced {n}");
+        let c = self.text.len().min(self.cursor_byte());
+        self.select_bytes(c, c);
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        let mut close = false;
+        let (mut next, mut prev, mut rep, mut rep_all) = (false, false, false, false);
+        let Some(f) = self.find.as_mut() else { return };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::MAGNIFYING_GLASS).weak());
+            let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(200.0));
+            if std::mem::take(&mut f.focus) {
+                r.request_focus();
+            }
+            if theme::submitted(ui, &r) {
+                next = !ui.input(|i| i.modifiers.shift);
+                prev = !next;
+                r.request_focus();
+            }
+            if r.changed() {
+                next = true;
+            }
+            ui.toggle_value(&mut f.case, "Aa").on_hover_text("Match case");
+            if ui.button(icon::ARROW_UP).on_hover_text("Previous (Shift+Enter)").clicked() {
+                prev = true;
+            }
+            if ui.button(icon::ARROW_DOWN).on_hover_text("Next (Enter, F3)").clicked() {
+                next = true;
+            }
+            if f.with_replace {
+                ui.add(egui::TextEdit::singleline(&mut f.replace).hint_text("Replace with").desired_width(180.0));
+                rep = ui.button("Replace").clicked();
+                rep_all = ui.button("Replace all").clicked();
+            } else if ui.button("Replace…").clicked() {
+                f.with_replace = true;
+            }
+            ui.label(RichText::new(&f.status).weak());
+            if ui.button(icon::X).on_hover_text("Close (Esc)").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) && r.has_focus()
+            {
+                close = true;
+            }
+        });
+        if next {
+            self.find_next(true);
+        } else if prev {
+            self.find_next(false);
+        }
+        if rep {
+            self.replace_one();
+        }
+        if rep_all {
+            self.replace_all();
+        }
+        if close {
+            self.find = None;
+            self.focus();
+        }
+    }
+
+    pub fn open_find(&mut self, replace: bool) {
+        let picked = self.selection_bytes().map(|(a, b)| self.text[a..b].to_string()).filter(|s| !s.contains('\n'));
+        let f = self.find.get_or_insert_with(Find::default);
+        f.focus = true;
+        f.with_replace |= replace;
+        if let Some(q) = picked {
+            f.query = q;
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, d: Dialect, font_size: f32) -> EditorOut {
+        let mut out = EditorOut::default();
+        if self.find.is_some() {
+            self.find_bar(ui);
+        }
+        let ctx = ui.ctx().clone();
+        if std::mem::take(&mut self.want_focus) {
+            ctx.memory_mut(|m| m.request_focus(self.id));
+        }
+        let focused = ctx.memory(|m| m.has_focus(self.id));
+        let mut edited = false;
+        let mut want_complete = false;
+        if focused {
+            let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+            if self.completion.is_some() {
+                let n = self.completion.as_ref().unwrap().items.len().max(1);
+                if consume(Modifiers::NONE, Key::ArrowDown) {
+                    self.completion.as_mut().unwrap().sel = (self.completion.as_ref().unwrap().sel + 1) % n;
+                }
+                if consume(Modifiers::NONE, Key::ArrowUp) {
+                    let c = self.completion.as_mut().unwrap();
+                    c.sel = (c.sel + n - 1) % n;
+                }
+                if consume(Modifiers::NONE, Key::Escape) {
+                    self.completion = None;
+                } else if consume(Modifiers::NONE, Key::Enter) || consume(Modifiers::NONE, Key::Tab) {
+                    self.accept_completion();
+                    edited = true;
+                }
+            }
+            if consume(Modifiers::COMMAND, Key::Space) {
+                want_complete = true;
+            }
+            if consume(Modifiers::COMMAND, Key::Slash) {
+                self.toggle_comment();
+                edited = true;
+            }
+            if consume(Modifiers::COMMAND, Key::Quote) {
+                self.cycle_case();
+                edited = true;
+            }
+            if consume(Modifiers::SHIFT, Key::Tab) {
+                self.indent(true);
+                edited = true;
+            } else if consume(Modifiers::NONE, Key::Tab) {
+                if self.selection_bytes().is_some_and(|(a, b)| self.text[a..b].contains('\n')) {
+                    self.indent(false);
+                } else {
+                    self.insert_at_cursor("    ");
+                }
+                edited = true;
+            }
+            if consume(Modifiers::NONE, Key::Enter) {
+                self.newline_indent();
+                edited = true;
+            }
+            if consume(Modifiers::COMMAND, Key::F) {
+                self.open_find(false);
+            }
+            if consume(Modifiers::COMMAND, Key::H) {
+                self.open_find(true);
+            }
+        }
+        if focused || self.find.is_some() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+                self.find_next(false);
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+                self.find_next(true);
+            }
+        }
+        if let Some((a, b)) = self.set_sel.take() {
+            let mut st = egui::TextEdit::load_state(&ctx, self.id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            st.store(&ctx, self.id);
+        }
+
+        let dark = ui.visuals().dark_mode;
+        let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
+        let font = theme::mono(font_size);
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        let lines = self.text.matches('\n').count() + 1;
+        let gutter = ((lines as f32).log10().floor() + 1.0).max(2.0) * char_w + 24.0;
+        let p = theme::pal(dark);
+        let bg = ui.visuals().extreme_bg_color;
+        ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, bg);
+        let rows = ((ui.available_height() / row_h) as usize).max(3);
+        let cursor_line = self.text[..self.cursor_byte().min(self.text.len())].matches('\n').count();
+        let id = self.id;
+        let scroll_to = self.scroll_to.take();
+        let error_line = self.error_line;
+        let scroll = egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| {
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
+                let job = highlighted(ui.ctx(), buf.as_str(), d, dark, font_size, fg);
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let te = egui::TextEdit::multiline(&mut self.text)
+                .id(id)
+                .font(font.clone())
+                .code_editor()
+                .lock_focus(true)
+                .desired_width(f32::INFINITY)
+                .desired_rows(rows)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: gutter as i8, right: 8, top: 6, bottom: 6 }))
+                .layouter(&mut layouter)
+                .show(ui);
+            // gutter with line numbers
+            let gpos = te.galley_pos;
+            let clip = ui.clip_rect();
+            let painter = ui.painter();
+            // sticky: stays at the left edge while the text scrolls under it
+            let gutter_rect = egui::Rect::from_min_max(egui::pos2(clip.left(), clip.top()), egui::pos2(clip.left() + gutter - 8.0, clip.bottom()));
+            painter.rect_filled(gutter_rect, 0.0, ui.visuals().faint_bg_color);
+            let mut line = 0;
+            let mut new_line = true;
+            for row in &te.galley.rows {
+                let y = gpos.y + row.rect().min.y;
+                if new_line && y + row_h >= clip.top() && y <= clip.bottom() {
+                    let (text, color) = if Some(line) == error_line {
+                        (icon::WARNING_CIRCLE.to_string(), p.err)
+                    } else if line == cursor_line {
+                        ((line + 1).to_string(), fg)
+                    } else {
+                        ((line + 1).to_string(), p.muted)
+                    };
+                    let cy = gpos.y + row.rect().center().y;
+                    painter.text(egui::pos2(clip.left() + gutter - 14.0, cy), egui::Align2::RIGHT_CENTER, text, font.clone(), color);
+                }
+                if new_line {
+                    line += 1;
+                }
+                new_line = row.ends_with_newline;
+                if y > clip.bottom() {
+                    break;
+                }
+            }
+            if let Some(c) = scroll_to {
+                let r = te.galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
+                ui.scroll_to_rect(r.expand(row_h * 2.0), None);
+            }
+            te
+        });
+        let te = scroll.inner;
+        if let Some(r) = te.cursor_range {
+            self.sel = (r.secondary.index.0, r.primary.index.0);
+        }
+        if !te.response.has_focus() {
+            self.completion = None;
+        }
+        let changed = te.response.changed();
+        out.changed = changed || edited;
+        if out.changed {
+            self.error_line = None;
+        }
+        // completion: on request, after typing a dot, and while the popup is open
+        let typed_dot = changed && self.text[..self.cursor_byte()].ends_with('.');
+        if want_complete || typed_dot || (self.completion.is_some() && out.changed) {
+            let (req, _) = self.completion_context();
+            if !want_complete && !typed_dot && req.prefix.is_empty() && req.qualifier.is_none() {
+                self.completion = None;
+            } else {
+                out.complete = Some(req);
+            }
+        }
+        if self.completion.as_ref().is_some_and(|c| c.items.is_empty()) {
+            self.completion = None;
+        }
+        if let Some(c) = self.completion.as_mut() {
+            let rect = te.galley.pos_from_cursor(CCursor::new(self.sel.1)).translate(te.galley_pos.to_vec2());
+            let mut accept = None;
+            egui::Area::new(id.with("completion"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.left_bottom() + egui::vec2(0.0, 2.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            for (i, item) in c.items.iter().enumerate() {
+                                let glyph = match item.kind {
+                                    CompKind::Keyword => icon::TEXT_AA,
+                                    CompKind::Object => icon::TABLE,
+                                    CompKind::Column => icon::COLUMNS,
+                                    CompKind::Function => icon::FUNCTION,
+                                    CompKind::Loading => icon::HOURGLASS,
+                                };
+                                let r = ui.selectable_label(i == c.sel, RichText::new(format!("{glyph}  {}", item.text)).font(font.clone()));
+                                if i == c.sel {
+                                    r.scroll_to_me(None);
+                                }
+                                if r.clicked() {
+                                    accept = Some(i);
+                                }
+                            }
+                        });
+                    });
+                });
+            if let Some(i) = accept {
+                c.sel = i;
+                self.accept_completion();
+                out.changed = true;
+                self.focus();
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ed(text: &str, a: usize, b: usize) -> Editor {
+        let mut e = Editor::new(Id::unique("t"), text.into());
+        e.sel = (a, b);
+        e
+    }
+
+    #[test]
+    fn comment_toggle_roundtrip() {
+        let mut e = ed("select 1\n  from dual", 0, 12);
+        e.toggle_comment();
+        assert_eq!(e.text, "-- select 1\n--   from dual");
+        e.sel = (0, 5);
+        e.toggle_comment();
+        assert_eq!(e.text, "select 1\n--   from dual");
+    }
+
+    #[test]
+    fn completion_context_reads_qualifier() {
+        let e = ed("select e.na from emp e", 11, 11);
+        let (req, start) = e.completion_context();
+        assert_eq!(req, CompRequest { qualifier: Some("e".into()), prefix: "na".into() });
+        assert_eq!(start, 9);
+    }
+
+    #[test]
+    fn indent_and_case() {
+        let mut e = ed("a\nb", 0, 3);
+        e.indent(false);
+        assert_eq!(e.text, "    a\n    b");
+        let mut e = ed("select", 0, 6);
+        e.cycle_case();
+        assert_eq!(e.text, "Select");
+        e.sel = (0, 6);
+        e.cycle_case();
+        assert_eq!(e.text, "SELECT");
+    }
+}

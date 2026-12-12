@@ -1,0 +1,379 @@
+//! Database sessions. Each session owns one connection on its own thread;
+//! the UI sends it closures and polls the returned [`Task`] every frame.
+
+pub mod mysql;
+pub mod oracle;
+pub mod pg;
+
+use crate::sql::Dialect;
+use serde::{Deserialize, Serialize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+
+pub type Cell = Option<String>;
+
+#[derive(Clone, Debug)]
+pub struct Col {
+    pub name: String,
+    pub ty: String,
+    pub numeric: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    pub cols: Vec<Col>,
+    pub rows: Vec<Vec<Cell>>,
+}
+
+impl Table {
+    pub fn text(&self, row: usize, col: usize) -> &str {
+        self.rows.get(row).and_then(|r| r.get(col)).and_then(|c| c.as_deref()).unwrap_or("")
+    }
+    /// First column of every row; for one-column metadata queries.
+    pub fn first_col(&self) -> Vec<String> {
+        (0..self.rows.len()).map(|r| self.text(r, 0).to_string()).collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DbError {
+    pub msg: String,
+    /// Byte offset of the error inside the statement, when the server knows it.
+    pub offset: Option<usize>,
+}
+
+impl DbError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        DbError { msg: msg.into(), offset: None }
+    }
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+pub type R<T> = Result<T, DbError>;
+
+pub enum Outcome {
+    Rows { table: Table, more: bool, tag: u64 },
+    Count { n: u64, verb: &'static str },
+    Done(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum ObjKind {
+    Table,
+    View,
+    MView,
+    Index,
+    Sequence,
+    Synonym,
+    Procedure,
+    Function,
+    Package,
+    Trigger,
+    Type,
+    DbLink,
+}
+
+impl ObjKind {
+    pub fn plural(self) -> &'static str {
+        match self {
+            ObjKind::Table => "Tables",
+            ObjKind::View => "Views",
+            ObjKind::MView => "Materialized Views",
+            ObjKind::Index => "Indexes",
+            ObjKind::Sequence => "Sequences",
+            ObjKind::Synonym => "Synonyms",
+            ObjKind::Procedure => "Procedures",
+            ObjKind::Function => "Functions",
+            ObjKind::Package => "Packages",
+            ObjKind::Trigger => "Triggers",
+            ObjKind::Type => "Types",
+            ObjKind::DbLink => "Database Links",
+        }
+    }
+    /// The name Oracle's catalog views use.
+    pub fn oracle(self) -> &'static str {
+        match self {
+            ObjKind::Table => "TABLE",
+            ObjKind::View => "VIEW",
+            ObjKind::MView => "MATERIALIZED VIEW",
+            ObjKind::Index => "INDEX",
+            ObjKind::Sequence => "SEQUENCE",
+            ObjKind::Synonym => "SYNONYM",
+            ObjKind::Procedure => "PROCEDURE",
+            ObjKind::Function => "FUNCTION",
+            ObjKind::Package => "PACKAGE",
+            ObjKind::Trigger => "TRIGGER",
+            ObjKind::Type => "TYPE",
+            ObjKind::DbLink => "DATABASE LINK",
+        }
+    }
+    pub fn has_data(self) -> bool {
+        matches!(self, ObjKind::Table | ObjKind::View | ObjKind::MView)
+    }
+    pub fn is_code(self, d: Dialect) -> bool {
+        match d {
+            Dialect::Oracle => {
+                matches!(self, ObjKind::Procedure | ObjKind::Function | ObjKind::Package | ObjKind::Trigger | ObjKind::Type)
+            }
+            Dialect::Postgres => matches!(self, ObjKind::Procedure | ObjKind::Function),
+            Dialect::MySql => matches!(self, ObjKind::Procedure | ObjKind::Function | ObjKind::Trigger),
+        }
+    }
+    /// Oracle units that have a separate body.
+    pub fn has_body(self) -> bool {
+        matches!(self, ObjKind::Package | ObjKind::Type)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ObjRef {
+    pub kind: ObjKind,
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum InfoTab {
+    Columns,
+    Constraints,
+    Indexes,
+    Triggers,
+    Grants,
+    Dependencies,
+    Details,
+    Errors,
+}
+
+impl InfoTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            InfoTab::Columns => "Columns",
+            InfoTab::Constraints => "Constraints",
+            InfoTab::Indexes => "Indexes",
+            InfoTab::Triggers => "Triggers",
+            InfoTab::Grants => "Grants",
+            InfoTab::Dependencies => "Dependencies",
+            InfoTab::Details => "Details",
+            InfoTab::Errors => "Errors",
+        }
+    }
+}
+
+pub trait Db: Send {
+    fn dialect(&self) -> Dialect;
+    /// Run one statement; a query keeps its cursor open for [`Db::fetch`].
+    fn exec(&mut self, sql: &str, binds: &[(String, Option<String>)], fetch: usize) -> R<Outcome>;
+    /// More rows from the cursor opened by the `exec` that returned `tag`.
+    fn fetch(&mut self, tag: u64, n: usize) -> R<(Vec<Vec<Cell>>, bool)>;
+    /// Run a catalog query and fetch every row as text.
+    fn query(&mut self, sql: &str, params: &[&str]) -> R<Table>;
+    fn commit(&mut self) -> R<()>;
+    fn rollback(&mut self) -> R<()>;
+    fn set_autocommit(&mut self, on: bool);
+    fn set_output(&mut self, on: bool) -> R<()>;
+    fn take_output(&mut self) -> R<Vec<String>>;
+    fn explain(&mut self, sql: &str) -> R<Table>;
+    fn schemas(&mut self) -> R<Vec<String>>;
+    /// Object names of one kind with a validity flag.
+    fn objects(&mut self, schema: &str, kind: ObjKind) -> R<Vec<(String, bool)>>;
+    fn info(&mut self, obj: &ObjRef, tab: InfoTab) -> R<Table>;
+    fn ddl(&mut self, obj: &ObjRef) -> R<String>;
+    /// Editable source of a code unit (`body` for package/type bodies).
+    fn source(&mut self, obj: &ObjRef, body: bool) -> R<String>;
+    /// Names of tables, views and other objects for completion.
+    fn completion_names(&mut self) -> R<Vec<String>>;
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ConnectParams {
+    pub dialect: Option<Dialect>,
+    pub host: String,
+    pub port: u16,
+    /// Oracle service name or SID, PostgreSQL database.
+    pub service: String,
+    pub use_sid: bool,
+    pub user: String,
+    #[serde(skip)]
+    pub password: String,
+    /// Oracle: EZConnect string, TNS alias or descriptor that replaces host/port/service.
+    pub connect_string: String,
+    /// Oracle: "", "SYSDBA" or "SYSOPER".
+    pub role: String,
+    /// PostgreSQL and MySQL encryption.
+    #[serde(default)]
+    pub tls: Tls,
+    /// Oracle: wallet folder or cloud wallet .zip.
+    #[serde(default)]
+    pub wallet: String,
+    /// Oracle: log in as the OS or Kerberos user (sqlnet.ora decides), no password.
+    #[serde(default)]
+    pub external_auth: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum Tls {
+    #[default]
+    Off,
+    /// Encrypt, but accept any server certificate (libpq's `sslmode=require`).
+    Require,
+    /// Encrypt and check the certificate against the public CA roots.
+    Verify,
+}
+
+pub struct Connected {
+    pub db: Box<dyn Db>,
+    pub cancel: Canceller,
+    pub banner: String,
+    pub schema: String,
+}
+
+pub enum Canceller {
+    Oracle(Arc<::oracle::Connection>),
+    Pg(postgres::CancelToken, tokio_postgres_rustls::MakeRustlsConnect),
+    MySql(::mysql::Opts, u32),
+}
+
+impl Canceller {
+    fn cancel(&self) {
+        match self {
+            Canceller::Oracle(c) => {
+                let _ = c.break_execution();
+            }
+            Canceller::Pg(t, tls) => {
+                let (t, tls) = (t.clone(), tls.clone());
+                std::thread::spawn(move || {
+                    let _ = t.cancel_query(tls);
+                });
+            }
+            Canceller::MySql(opts, id) => {
+                let (opts, id) = (opts.clone(), *id);
+                std::thread::spawn(move || mysql::cancel(&opts, id));
+            }
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut dyn Db) + Send>;
+
+/// Handle to a connection that lives on its own thread. Dropping it closes it.
+pub struct Session {
+    tx: Sender<Job>,
+    busy: Arc<AtomicUsize>,
+    canceller: Canceller,
+    pub dialect: Dialect,
+    pub banner: String,
+    pub schema: String,
+}
+
+/// Result of work running on a session thread.
+pub struct Task<T>(Receiver<R<T>>);
+
+impl<T> Task<T> {
+    pub fn poll(&mut self) -> Option<R<T>> {
+        match self.0.try_recv() {
+            Ok(v) => Some(v),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(DbError::new("The session was closed."))),
+        }
+    }
+
+    /// Run `f` on a plain background thread (file dialogs, downloads).
+    pub fn spawn(ctx: &egui::Context, f: impl FnOnce() -> R<T> + Send + 'static) -> Self
+    where
+        T: Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|e| Err(DbError::new(panic_text(e)))));
+            ctx.request_repaint();
+        });
+        Task(rx)
+    }
+}
+
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+impl Session {
+    pub fn connect(p: ConnectParams, ctx: egui::Context) -> Task<Session> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("db {}", p.user))
+            .spawn(move || {
+                let dialect = p.dialect.unwrap_or(Dialect::Oracle);
+                let res = catch_unwind(AssertUnwindSafe(|| match dialect {
+                    Dialect::Oracle => oracle::connect(&p),
+                    Dialect::Postgres => pg::connect(&p),
+                    Dialect::MySql => mysql::connect(&p),
+                }))
+                .unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
+                let Connected { mut db, cancel, banner, schema } = match res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
+                let (job_tx, job_rx) = mpsc::channel::<Job>();
+                let session =
+                    Session { tx: job_tx, busy: Arc::new(AtomicUsize::new(0)), canceller: cancel, dialect, banner, schema };
+                let _ = tx.send(Ok(session));
+                ctx.request_repaint();
+                // runs until every Session handle (and so the sender) is gone
+                for job in job_rx {
+                    job(db.as_mut());
+                }
+            })
+            .expect("spawn session thread");
+        Task(rx)
+    }
+
+    /// Queue work on the session thread; jobs run one at a time, in order.
+    pub fn run<T: Send + 'static>(
+        &self,
+        ctx: &egui::Context,
+        f: impl FnOnce(&mut dyn Db) -> R<T> + Send + 'static,
+    ) -> Task<T> {
+        let (tx, rx) = mpsc::channel();
+        let busy = self.busy.clone();
+        let ctx = ctx.clone();
+        busy.fetch_add(1, Ordering::SeqCst);
+        let job: Job = Box::new(move |db| {
+            let r = catch_unwind(AssertUnwindSafe(|| f(db))).unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
+            busy.fetch_sub(1, Ordering::SeqCst);
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        if self.tx.send(job).is_err() {
+            self.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+        Task(rx)
+    }
+
+    /// Interrupt the statement that is running now.
+    pub fn cancel(&self) {
+        self.canceller.cancel();
+    }
+}
+
+/// Monotonic tags that tie a result grid to the cursor it may fetch from.
+pub fn next_tag() -> u64 {
+    static TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    TAG.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod live_tests;

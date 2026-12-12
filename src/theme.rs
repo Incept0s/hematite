@@ -1,0 +1,424 @@
+//! Look and feel: the desktop's own fonts, one rust accent (the app is named
+//! after an iron oxide), light and dark.
+
+use crate::store::{Settings, ThemePref};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Theme, ThemePreference, Visuals};
+use std::process::Command;
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub accent: Color32,
+    pub on_accent: Color32,
+    pub muted: Color32,
+    pub keyword: Color32,
+    pub string: Color32,
+    pub comment: Color32,
+    pub number: Color32,
+    pub bind: Color32,
+    pub function: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub err: Color32,
+    pub added: Color32,
+    pub changed: Color32,
+    pub deleted: Color32,
+    pub cell_sel: Color32,
+}
+
+pub fn pal(dark: bool) -> Pal {
+    if dark {
+        Pal {
+            accent: Color32::from_rgb(0xE0, 0x7A, 0x45),
+            on_accent: Color32::from_rgb(0x1B, 0x0F, 0x08),
+            muted: Color32::from_rgb(0x9A, 0xA1, 0xAB),
+            keyword: Color32::from_rgb(0x7F, 0xAE, 0xF5),
+            string: Color32::from_rgb(0xE6, 0xA8, 0x6E),
+            comment: Color32::from_rgb(0x84, 0x8C, 0x97),
+            number: Color32::from_rgb(0x55, 0xC6, 0xB5),
+            bind: Color32::from_rgb(0xF2, 0x8B, 0x8B),
+            function: Color32::from_rgb(0x6C, 0xCB, 0xDF),
+            ok: Color32::from_rgb(0x7D, 0xC9, 0x6E),
+            warn: Color32::from_rgb(0xE8, 0xB8, 0x4A),
+            err: Color32::from_rgb(0xF2, 0x7B, 0x7B),
+            added: Color32::from_rgba_unmultiplied(0x7D, 0xC9, 0x6E, 34),
+            changed: Color32::from_rgba_unmultiplied(0xE8, 0xB8, 0x4A, 34),
+            deleted: Color32::from_rgba_unmultiplied(0xF2, 0x7B, 0x7B, 34),
+            cell_sel: Color32::from_rgba_unmultiplied(0xE0, 0x7A, 0x45, 56),
+        }
+    } else {
+        Pal {
+            accent: Color32::from_rgb(0xB7, 0x41, 0x0E),
+            on_accent: Color32::WHITE,
+            muted: Color32::from_rgb(0x52, 0x5C, 0x6B),
+            keyword: Color32::from_rgb(0x1E, 0x40, 0xAF),
+            string: Color32::from_rgb(0x9A, 0x34, 0x12),
+            comment: Color32::from_rgb(0x64, 0x74, 0x8B),
+            number: Color32::from_rgb(0x0F, 0x76, 0x6E),
+            bind: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+            function: Color32::from_rgb(0x0E, 0x74, 0x90),
+            ok: Color32::from_rgb(0x2F, 0x6B, 0x12),
+            warn: Color32::from_rgb(0x92, 0x5A, 0x06),
+            err: Color32::from_rgb(0xB4, 0x23, 0x18),
+            added: Color32::from_rgba_unmultiplied(0x4D, 0x7C, 0x0F, 30),
+            changed: Color32::from_rgba_unmultiplied(0xD9, 0x9A, 0x06, 40),
+            deleted: Color32::from_rgba_unmultiplied(0xB4, 0x23, 0x18, 30),
+            cell_sel: Color32::from_rgba_unmultiplied(0xB7, 0x41, 0x0E, 58),
+        }
+    }
+}
+
+pub fn of(ui: &egui::Ui) -> Pal {
+    pal(ui.visuals().dark_mode)
+}
+
+fn gsetting(key: &str) -> Option<String> {
+    gsetting_of("org.gnome.desktop.interface", key)
+}
+
+pub fn gsetting_of(schema: &str, key: &str) -> Option<String> {
+    let out = Command::new("gsettings").args(["get", schema, key]).output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    Some(s.trim().trim_matches('\'').to_string())
+}
+
+/// macOS system fonts: SF Pro and SF Mono, with older fallbacks.
+#[cfg(target_os = "macos")]
+fn font_file(setting: &str, _fallback: &str) -> Option<Vec<u8>> {
+    let files: &[&str] = if setting == "font-name" {
+        &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]
+    } else {
+        &["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"]
+    };
+    files.iter().find_map(|f| std::fs::read(f).ok())
+}
+
+/// Resolve a GNOME font setting like "Adwaita Sans 11" to a font file.
+#[cfg(not(target_os = "macos"))]
+fn font_file(setting: &str, fallback: &str) -> Option<Vec<u8>> {
+    let spec = gsetting(setting).unwrap_or_else(|| fallback.into());
+    let family = spec.rsplit_once(' ').filter(|(_, size)| size.parse::<f32>().is_ok()).map_or(spec.as_str(), |(f, _)| f);
+    let out = Command::new("fc-match").args(["-f", "%{file}", family]).output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    std::fs::read(path.trim()).ok()
+}
+
+/// Phosphor maps a-z, space and '-' to blank ligature glyphs. Move those
+/// cmap segments into the surrogate range, which no `char` can hit, so the
+/// icon font can go first, ahead of UI fonts with private-use glyphs of their own.
+fn icon_font() -> Vec<u8> {
+    let mut d = egui_phosphor::Variant::Regular.font_bytes().to_vec();
+    let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as usize;
+    let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
+    for i in 0..be16(&d, 4) {
+        let rec = 12 + 16 * i;
+        if &d[rec..rec + 4] != b"cmap" {
+            continue;
+        }
+        let cmap = be32(&d, rec + 8);
+        for t in 0..be16(&d, cmap + 2) {
+            let sub = cmap + be32(&d, cmap + 4 + 8 * t + 4);
+            if be16(&d, sub) != 4 {
+                continue;
+            }
+            let segx2 = be16(&d, sub + 6);
+            let (ends, starts) = (sub + 14, sub + 14 + segx2 + 2);
+            for s in 0..segx2 / 2 {
+                if be16(&d, ends + 2 * s) >= 0xE000 {
+                    break;
+                }
+                let v = (0xD800 + s as u16).to_be_bytes();
+                d[ends + 2 * s..ends + 2 * s + 2].copy_from_slice(&v);
+                d[starts + 2 * s..starts + 2 * s + 2].copy_from_slice(&v);
+            }
+        }
+    }
+    d
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    for (name, setting, fallback, family) in [
+        ("ui", "font-name", "sans-serif", FontFamily::Proportional),
+        ("mono", "monospace-font-name", "monospace", FontFamily::Monospace),
+    ] {
+        if let Some(bytes) = font_file(setting, fallback) {
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.families.entry(family).or_default().insert(0, name.into());
+        }
+    }
+    let icons = FontData::from_owned(icon_font()).tweak(egui::FontTweak { y_offset_factor: 0.1, ..Default::default() });
+    fonts.font_data.insert("phosphor".into(), Arc::new(icons));
+    for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts.families.entry(fam).or_default().insert(0, "phosphor".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// The system's reduce-motion switch; motion is off when it is on.
+pub fn animations_enabled() -> bool {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("defaults").args(["read", "com.apple.universalaccess", "reduceMotion"]).output();
+        return !out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
+    }
+    gsetting("enable-animations").is_none_or(|v| v != "false")
+}
+
+fn visuals(dark: bool) -> Visuals {
+    let p = pal(dark);
+    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let (panel, window, extreme, faint, line, text) = if dark {
+        (
+            Color32::from_rgb(0x1A, 0x1C, 0x20),
+            Color32::from_rgb(0x22, 0x25, 0x2A),
+            Color32::from_rgb(0x13, 0x15, 0x18),
+            Color32::from_rgb(0x20, 0x23, 0x28),
+            Color32::from_rgb(0x30, 0x34, 0x3B),
+            Color32::from_rgb(0xE6, 0xE8, 0xEB),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xF4, 0xF5, 0xF7),
+            Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            Color32::from_rgb(0xF0, 0xF2, 0xF5),
+            Color32::from_rgb(0xDD, 0xE1, 0xE7),
+            Color32::from_rgb(0x0F, 0x17, 0x2A),
+        )
+    };
+    v.panel_fill = panel;
+    v.window_fill = window;
+    v.extreme_bg_color = extreme;
+    v.text_edit_bg_color = Some(extreme);
+    v.faint_bg_color = faint;
+    v.window_stroke = Stroke::new(1.0, line);
+    v.hyperlink_color = p.accent;
+    v.warn_fg_color = p.warn;
+    v.error_fg_color = p.err;
+    v.selection.bg_fill = p.cell_sel.gamma_multiply(1.6);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, line);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, text);
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = CornerRadius::same(6);
+        w.expansion = 0.0;
+    }
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
+    // fields and buttons keep an edge on white dialogs
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, line);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, line.gamma_multiply(1.4));
+    v
+}
+
+pub fn apply(ctx: &egui::Context, s: &Settings) {
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.set_visuals_of(theme, visuals(theme == Theme::Dark));
+        ctx.style_mut_of(theme, |st| {
+            st.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            st.spacing.button_padding = egui::vec2(10.0, 4.0);
+            st.spacing.interact_size.y = 24.0;
+            st.spacing.menu_margin = egui::Margin::same(6);
+            st.spacing.window_margin = egui::Margin::same(14);
+            st.interaction.selectable_labels = false;
+            st.animation_time = if animations_enabled() { 0.12 } else { 0.0 };
+            st.url_in_tooltip = false;
+        });
+    }
+    ctx.set_theme(match s.theme {
+        ThemePref::System => ThemePreference::System,
+        ThemePref::Light => ThemePreference::Light,
+        ThemePref::Dark => ThemePreference::Dark,
+    });
+}
+
+pub fn mono(size: f32) -> egui::FontId {
+    egui::FontId::monospace(size)
+}
+
+/// A filled call-to-action button in the accent colour.
+pub fn primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    let p = of(ui);
+    ui.add(egui::Button::new(egui::RichText::new(text.into()).color(p.on_accent)).fill(p.accent))
+}
+
+/// Focus `r` when a dialog opens. egui leaves focus on the widget behind a
+/// modal (the editor), so check the layer, not just "nothing focused".
+pub fn autofocus(ui: &egui::Ui, r: &egui::Response) {
+    let focus = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+    if !focus.is_some_and(|f| f.layer_id == r.layer_id) {
+        r.request_focus();
+    }
+}
+
+/// Enter pressed in a single-line field. egui drops focus only after the
+/// frame, so `lost_focus` and the key press never show up together.
+pub fn submitted(ui: &egui::Ui, r: &egui::Response) -> bool {
+    (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+/// Split the remaining space into top and bottom rects with a draggable
+/// divider; `bottom_h` is the bottom height and follows the pointer 1:1.
+pub fn vsplit(ui: &mut egui::Ui, id: egui::Id, bottom_h: &mut f32) -> (egui::Rect, egui::Rect) {
+    let avail = ui.available_rect_before_wrap();
+    let gap = 7.0;
+    let max = (avail.height() - 120.0).max(90.0);
+    *bottom_h = bottom_h.clamp(90.0, max);
+    let split_y = avail.max.y - *bottom_h - gap;
+    let top = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x, split_y));
+    let bar = egui::Rect::from_min_max(egui::pos2(avail.min.x, split_y), egui::pos2(avail.max.x, split_y + gap));
+    let bottom = egui::Rect::from_min_max(egui::pos2(avail.min.x, split_y + gap), avail.max);
+    let r = ui.interact(bar, id, egui::Sense::drag());
+    if r.dragged() {
+        *bottom_h = (*bottom_h - r.drag_delta().y).clamp(90.0, max);
+    }
+    let active = r.hovered() || r.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let stroke = if active {
+        Stroke::new(2.0, of(ui).accent)
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke
+    };
+    ui.painter().hline(bar.x_range(), bar.center().y, stroke);
+    ui.advance_cursor_after_rect(avail);
+    (top, bottom)
+}
+
+/// Horizontal padding of the window chrome (menu bar, sidebar, status bar).
+pub const CHROME_PAD: i8 = 12;
+/// Padding inside content areas (toolbars, result headers).
+pub const CONTENT_PAD: i8 = 8;
+
+/// Hairline colour shared by every divider.
+pub fn line(ui: &egui::Ui) -> Color32 {
+    ui.visuals().widgets.noninteractive.bg_stroke.color
+}
+
+/// A dialog: centred, 20 px padding, the large window radius.
+pub fn modal(id: impl std::hash::Hash + std::fmt::Debug, ctx: &egui::Context) -> egui::Modal {
+    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(CornerRadius::same(12));
+    egui::Modal::new(egui::Id::unique(id)).frame(frame)
+}
+
+/// Tab bar and tab body styled from the same palette as the rest of the app.
+pub fn dock_style(ui: &egui::Ui) -> egui_dock::Style {
+    let v = ui.visuals();
+    let p = of(ui);
+    let fg = v.widgets.noninteractive.fg_stroke.color;
+    let chrome = v.panel_fill;
+    let content = v.window_fill;
+    let mut s = egui_dock::Style::from_egui(ui.style());
+    s.main_surface_border_stroke = Stroke::NONE;
+    s.dock_area_padding = None;
+    s.tab_bar.bg_fill = chrome;
+    s.tab_bar.height = 34.0;
+    s.tab_bar.hline_color = line(ui);
+    s.tab_bar.corner_radius = CornerRadius::ZERO;
+    s.tab_bar.inner_margin = egui::Margin { left: 6, right: 6, top: 4, bottom: 0 };
+    s.tab.spacing = 2.0;
+    s.tab.hline_below_active_tab_name = false;
+    let tab = |bg: Color32, text: Color32, outline: Color32| egui_dock::TabInteractionStyle {
+        outline_color: outline,
+        corner_radius: CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 },
+        bg_fill: bg,
+        text_color: text,
+    };
+    s.tab.inactive = tab(chrome, p.muted, Color32::TRANSPARENT);
+    s.tab.inactive_with_kb_focus = tab(chrome, fg, p.accent);
+    s.tab.hovered = tab(v.widgets.hovered.weak_bg_fill, fg, Color32::TRANSPARENT);
+    s.tab.active = tab(content, fg, line(ui));
+    s.tab.active_with_kb_focus = tab(content, fg, p.accent);
+    s.tab.focused = tab(content, fg, line(ui));
+    s.tab.focused_with_kb_focus = tab(content, fg, p.accent);
+    s.tab.tab_body.bg_fill = content;
+    s.tab.tab_body.stroke = Stroke::NONE;
+    s.tab.tab_body.corner_radius = CornerRadius::ZERO;
+    s.tab.tab_body.inner_margin = egui::Margin::ZERO;
+    s.separator.color_idle = line(ui);
+    s.separator.color_hovered = p.accent;
+    s.separator.color_dragged = p.accent;
+    s.separator.width = 1.0;
+    s.buttons.close_tab_color = p.muted;
+    s.buttons.close_tab_active_color = fg;
+    s.buttons.close_tab_bg_fill = v.widgets.hovered.weak_bg_fill;
+    s.overlay.selection_color = p.cell_sel;
+    s
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum WinButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Window buttons left and right of the title bar, from GNOME's
+/// `button-layout` (e.g. "appmenu:minimize,maximize,close").
+pub fn window_buttons() -> (Vec<WinButton>, Vec<WinButton>) {
+    // macOS draws its own traffic lights
+    if cfg!(target_os = "macos") {
+        return (Vec::new(), Vec::new());
+    }
+    let layout = gsetting_of("org.gnome.desktop.wm.preferences", "button-layout").unwrap_or_else(|| ":minimize,maximize,close".into());
+    parse_buttons(&layout)
+}
+
+fn parse_buttons(layout: &str) -> (Vec<WinButton>, Vec<WinButton>) {
+    let side = |s: &str| {
+        s.split(',')
+            .filter_map(|b| match b.trim() {
+                "minimize" => Some(WinButton::Minimize),
+                "maximize" => Some(WinButton::Maximize),
+                "close" => Some(WinButton::Close),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (l, r) = layout.split_once(':').unwrap_or(("", layout));
+    (side(l), side(r))
+}
+
+/// A round window button in the title bar.
+pub fn window_button(ui: &mut egui::Ui, b: WinButton, maximized: bool) -> egui::Response {
+    let (glyph, label) = match b {
+        WinButton::Minimize => (egui_phosphor::regular::MINUS, "Minimize"),
+        WinButton::Maximize if maximized => (egui_phosphor::regular::CORNERS_IN, "Restore"),
+        WinButton::Maximize => (egui_phosphor::regular::CORNERS_OUT, "Maximize"),
+        WinButton::Close => (egui_phosphor::regular::X, "Close"),
+    };
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    // the menu bar blanks button fills in its local style; use the app's
+    let style = ui.ctx().global_style();
+    let v = &style.visuals;
+    let bg = if r.is_pointer_button_down_on() {
+        v.widgets.active.weak_bg_fill
+    } else if r.hovered() {
+        v.widgets.hovered.weak_bg_fill
+    } else {
+        v.widgets.inactive.weak_bg_fill
+    };
+    ui.painter().circle_filled(rect.center(), 12.0, bg);
+    let fg = v.widgets.noninteractive.fg_stroke.color;
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(13.0), fg);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    r.on_hover_text(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_layouts() {
+        use WinButton::*;
+        assert_eq!(parse_buttons("appmenu:minimize,maximize,close"), (vec![], vec![Minimize, Maximize, Close]));
+        assert_eq!(parse_buttons("close,minimize,maximize:appmenu"), (vec![Close, Minimize, Maximize], vec![]));
+        assert_eq!(parse_buttons(":close"), (vec![], vec![Close]));
+    }
+}

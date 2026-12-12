@@ -1,0 +1,516 @@
+//! Everything that is written to disk: connections, settings, history, open
+//! worksheets. Passwords go to the desktop keyring through `secret-tool`.
+
+use crate::db::ConnectParams;
+use crate::sql::Dialect;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback))
+        .join("hematite")
+}
+
+/// macOS keeps settings and data together in Application Support.
+fn mac_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Hematite")
+}
+
+pub fn config_dir() -> PathBuf {
+    if cfg!(target_os = "macos") { mac_dir() } else { xdg("XDG_CONFIG_HOME", ".config") }
+}
+
+pub fn data_dir() -> PathBuf {
+    if cfg!(target_os = "macos") { mac_dir() } else { xdg("XDG_DATA_HOME", ".local/share") }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ConnConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub params: ConnectParams,
+    pub save_password: bool,
+    pub color: Option<[u8; 3]>,
+    pub autocommit: bool,
+}
+
+impl ConnConfig {
+    pub fn new(dialect: Dialect) -> Self {
+        let (port, service) = match dialect {
+            Dialect::Oracle => (1521, "FREEPDB1"),
+            Dialect::Postgres => (5432, "postgres"),
+            Dialect::MySql => (3306, ""),
+        };
+        ConnConfig {
+            id: new_id(),
+            name: String::new(),
+            params: ConnectParams {
+                dialect: Some(dialect),
+                host: "localhost".into(),
+                port,
+                service: service.into(),
+                ..Default::default()
+            },
+            save_password: true,
+            color: None,
+            autocommit: dialect != Dialect::Oracle,
+        }
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.params.dialect.unwrap_or(Dialect::Oracle)
+    }
+
+    /// "user@host:port/service" for subtitles.
+    pub fn summary(&self) -> String {
+        let p = &self.params;
+        if !p.connect_string.trim().is_empty() {
+            return format!("{}@{}", p.user, p.connect_string.trim());
+        }
+        format!("{}@{}:{}/{}", p.user, p.host, p.port, p.service)
+    }
+}
+
+pub fn new_id() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{:x}{:04x}", t.as_nanos(), std::process::id() & 0xffff)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Rows per fetch in result grids.
+    pub fetch_size: usize,
+    /// Rows printed per query in script output.
+    pub script_rows: usize,
+    pub editor_font: f32,
+    pub theme: ThemePref,
+    pub null_text: String,
+    pub capture_output: bool,
+    pub sidebar: bool,
+    /// Folder with tnsnames.ora and sqlnet.ora; empty means $TNS_ADMIN.
+    pub tns_admin: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            fetch_size: 200,
+            script_rows: 5000,
+            editor_font: 14.0,
+            theme: ThemePref::System,
+            null_text: "(null)".into(),
+            capture_output: true,
+            sidebar: true,
+            tns_admin: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryItem {
+    pub at: String,
+    pub conn: String,
+    pub sql: String,
+    pub ok: bool,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SavedSheet {
+    pub conn: Option<String>,
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub text: String,
+    /// The file content when it was last saved, to know if the text is dirty.
+    pub saved: Option<String>,
+}
+
+pub struct Store {
+    pub conns: Vec<ConnConfig>,
+    pub settings: Settings,
+    pub history: Vec<HistoryItem>,
+}
+
+const HISTORY_KEEP: usize = 5000;
+
+fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            // keep the unreadable file instead of overwriting it later
+            let _ = std::fs::copy(path, path.with_extension("json.broken"));
+            eprintln!("hematite: {}: {e}", path.display());
+            T::default()
+        }),
+        Err(_) => T::default(),
+    }
+}
+
+/// Write via a temp file and rename, so a crash never leaves half a file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(tmp, path)
+}
+
+impl Store {
+    pub fn load() -> Store {
+        let history = std::fs::read_to_string(data_dir().join("history.jsonl"))
+            .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect::<Vec<HistoryItem>>())
+            .unwrap_or_default();
+        let skip = history.len().saturating_sub(HISTORY_KEEP);
+        Store {
+            conns: read_json(&config_dir().join("connections.json")),
+            settings: read_json(&config_dir().join("settings.json")),
+            history: history.into_iter().skip(skip).collect(),
+        }
+    }
+
+    pub fn save_conns(&self) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(&self.conns).map_err(|e| e.to_string())?;
+        write_atomic(&config_dir().join("connections.json"), &json).map_err(|e| e.to_string())
+    }
+
+    pub fn save_settings(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.settings) {
+            let _ = write_atomic(&config_dir().join("settings.json"), &json);
+        }
+    }
+
+    pub fn add_history(&mut self, item: HistoryItem) {
+        let path = data_dir().join("history.jsonl");
+        let _ = std::fs::create_dir_all(data_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{}", serde_json::to_string(&item).unwrap_or_default());
+        }
+        self.history.push(item);
+        if self.history.len() > HISTORY_KEEP * 2 {
+            // compact the file once it holds twice what we keep
+            self.history.drain(..self.history.len() - HISTORY_KEEP);
+            let text: String =
+                self.history.iter().map(|h| serde_json::to_string(h).unwrap_or_default() + "\n").collect();
+            let _ = write_atomic(&path, text.as_bytes());
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        let _ = std::fs::remove_file(data_dir().join("history.jsonl"));
+    }
+
+    pub fn conn(&self, id: &str) -> Option<&ConnConfig> {
+        self.conns.iter().find(|c| c.id == id)
+    }
+}
+
+pub fn load_sheets() -> Vec<SavedSheet> {
+    read_json(&data_dir().join("worksheets.json"))
+}
+
+pub fn save_sheets(sheets: &[SavedSheet]) {
+    if let Ok(json) = serde_json::to_vec(sheets) {
+        let _ = write_atomic(&data_dir().join("worksheets.json"), &json);
+    }
+}
+
+// ---- keyring --------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+pub fn password_get(id: &str) -> Option<String> {
+    String::from_utf8(security_framework::passwords::get_generic_password("Hematite", id).ok()?).ok()
+}
+
+#[cfg(target_os = "macos")]
+pub fn password_set(id: &str, _label: &str, password: &str) -> Result<(), String> {
+    security_framework::passwords::set_generic_password("Hematite", id, password.as_bytes())
+        .map_err(|e| format!("The Keychain refused the password: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn password_clear(id: &str) {
+    let _ = security_framework::passwords::delete_generic_password("Hematite", id);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn password_get(id: &str) -> Option<String> {
+    let out = Command::new("secret-tool").args(["lookup", "application", "hematite", "connection", id]).output().ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn password_set(id: &str, label: &str, password: &str) -> Result<(), String> {
+    let mut child = Command::new("secret-tool")
+        .args(["store", &format!("--label=Hematite: {label}"), "application", "hematite", "connection", id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("secret-tool not available ({e}); the password was not saved"))?;
+    child.stdin.take().unwrap().write_all(password.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("Keyring refused the password: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn password_clear(id: &str) {
+    let _ = Command::new("secret-tool").args(["clear", "application", "hematite", "connection", id]).status();
+}
+
+// ---- SQL Developer import ---------------------------------------------------
+
+/// Parse the part of a JDBC thin URL after `@` into connect params.
+pub fn parse_jdbc(url: &str, p: &mut ConnectParams) {
+    let rest = url.split_once('@').map_or(url, |(_, r)| r).trim();
+    if let Some(ez) = rest.strip_prefix("//") {
+        let (hostport, service) = ez.split_once('/').unwrap_or((ez, ""));
+        let (host, port) = hostport.rsplit_once(':').unwrap_or((hostport, "1521"));
+        p.host = host.into();
+        p.port = port.parse().unwrap_or(1521);
+        p.service = service.into();
+        p.use_sid = false;
+    } else if rest.starts_with('(') {
+        p.connect_string = rest.into();
+    } else if let [host, port, sid] = rest.split(':').collect::<Vec<_>>()[..] {
+        p.host = host.into();
+        p.port = port.parse().unwrap_or(1521);
+        p.service = sid.into();
+        p.use_sid = true;
+    } else {
+        p.connect_string = rest.into();
+    }
+}
+
+/// Connections saved by Oracle SQL Developer (without passwords).
+pub fn sqldeveloper_connections() -> Vec<ConnConfig> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".sqldeveloper");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("system"))
+        .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("o.jdeveloper.db.connection"))
+        .map(|e| e.path().join("connections.json"))
+        .filter(|p| p.exists())
+        .collect();
+    files.sort();
+    let Some(newest) = files.last() else { return Vec::new() };
+    let Ok(v) = std::fs::read_to_string(newest).map(|s| serde_json::from_str::<serde_json::Value>(&s)) else {
+        return Vec::new();
+    };
+    let Ok(v) = v else { return Vec::new() };
+    let mut out = Vec::new();
+    for c in v["connections"].as_array().into_iter().flatten() {
+        let info = &c["info"];
+        let s = |k: &str| info[k].as_str().unwrap_or("").to_string();
+        if !s("driver").is_empty() && !s("driver").contains("oracle") {
+            continue;
+        }
+        let mut cfg = ConnConfig::new(Dialect::Oracle);
+        cfg.name = c["name"].as_str().unwrap_or("Imported").to_string();
+        cfg.params.user = s("user");
+        cfg.params.role = s("role").to_uppercase();
+        if !s("customUrl").is_empty() {
+            parse_jdbc(&s("customUrl"), &mut cfg.params);
+        } else {
+            cfg.params.host = s("hostname");
+            cfg.params.port = s("port").parse().unwrap_or(1521);
+            if !s("serviceName").is_empty() {
+                cfg.params.service = s("serviceName");
+            } else {
+                cfg.params.service = s("sid");
+                cfg.params.use_sid = true;
+            }
+        }
+        out.push(cfg);
+    }
+    out
+}
+
+// ---- Oracle Instant Client ----------------------------------------------------
+
+#[cfg(not(target_os = "macos"))]
+const IC_URL: &str = "https://download.oracle.com/otn_software/linux/instantclient/instantclient-basiclite-linuxx64.zip";
+#[cfg(target_os = "macos")]
+const IC_URL: &str = "https://download.oracle.com/otn_software/mac/instantclient/instantclient-basiclite-macos-arm64.dmg";
+
+fn has_client(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("libclntsh.so") || n.starts_with("libclntsh.dylib")
+        })
+}
+
+/// The Instant Client directory to load, if one is installed in a known place.
+/// `None` lets ODPI-C search the usual library path.
+pub fn instant_client_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    // macOS: Oracle's install_ic.sh copies the client to ~/Downloads
+    let mut roots = vec![data_dir(), home.join(".local/opt"), PathBuf::from("/opt/oracle"), home.join("Downloads")];
+    if let Some(oh) = std::env::var_os("ORACLE_HOME") {
+        roots.insert(0, PathBuf::from(oh));
+    }
+    for root in roots {
+        if root.join("lib").is_dir() && has_client(&root.join("lib")) {
+            return Some(root.join("lib"));
+        }
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("instantclient")) && has_client(p))
+            .collect();
+        found.sort();
+        if let Some(p) = found.pop() {
+            return Some(p);
+        }
+    }
+    // RPM installs
+    let mut rpm: Vec<PathBuf> = std::fs::read_dir("/usr/lib/oracle")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("client64/lib"))
+        .filter(|p| has_client(p))
+        .collect();
+    rpm.sort();
+    rpm.pop()
+}
+
+/// Copy Instant Client out of Oracle's macOS disk image into `dir`.
+fn install_dmg(dmg: &Path, dir: &Path) -> bool {
+    let mnt = dir.join("dmg-mount");
+    let _ = std::fs::create_dir_all(&mnt);
+    let attached = Command::new("hdiutil")
+        .args(["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mnt)
+        .arg(dmg)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !attached {
+        return false;
+    }
+    // the files sit at the volume root or in one sub folder
+    let src = if has_client(&mnt) {
+        Some(mnt.clone())
+    } else {
+        std::fs::read_dir(&mnt).into_iter().flatten().flatten().map(|e| e.path()).find(|p| has_client(p))
+    };
+    let ok = src.is_some_and(|src| {
+        let name = src
+            .file_name()
+            .filter(|n| n.to_string_lossy().starts_with("instantclient"))
+            .map_or_else(|| "instantclient_mac".into(), |n| n.to_owned());
+        Command::new("cp").arg("-R").arg(&src).arg(dir.join(name)).status().is_ok_and(|s| s.success())
+    });
+    let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
+    let _ = std::fs::remove_dir(&mnt);
+    ok
+}
+
+fn unzip(zip: &Path, dir: &Path) -> bool {
+    match Command::new("unzip").arg("-qo").arg(zip).arg("-d").arg(dir).status() {
+        Ok(s) => s.success(),
+        Err(_) => Command::new("python3")
+            .args(["-I", "-m", "zipfile", "-e"])
+            .arg(zip)
+            .arg(dir)
+            .status()
+            .is_ok_and(|s| s.success()),
+    }
+}
+
+/// Unpack a cloud wallet zip into the data dir; returns the wallet folder.
+pub fn unpack_wallet(zip: &Path) -> Result<PathBuf, String> {
+    let name = zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "wallet".into());
+    let dir = data_dir().join("wallets").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if !unzip(zip, &dir) {
+        return Err(format!("Could not unpack {} (needs unzip or python3).", zip.display()));
+    }
+    Ok(dir)
+}
+
+/// The TNS_ADMIN folder from the settings, read before the Oracle client starts.
+pub fn tns_admin() -> String {
+    read_json::<Settings>(&config_dir().join("settings.json")).tns_admin
+}
+
+/// Download and unpack Instant Client Basic Light into the data dir.
+pub fn download_instant_client() -> Result<PathBuf, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let zip = dir.join(if cfg!(target_os = "macos") { "instantclient.dmg" } else { "instantclient.zip" });
+    let st = Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(&zip)
+        .arg(IC_URL)
+        .status()
+        .map_err(|e| format!("curl is needed to download: {e}"))?;
+    if !st.success() {
+        return Err(format!("Download failed ({st}). URL: {IC_URL}"));
+    }
+    let ok = if cfg!(target_os = "macos") { install_dmg(&zip, &dir) } else { unzip(&zip, &dir) };
+    let _ = std::fs::remove_file(&zip);
+    if !ok {
+        return Err("Could not unpack the archive (needs unzip or python3).".into());
+    }
+    instant_client_dir().ok_or_else(|| "Archive unpacked but libclntsh was not found.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jdbc_urls() {
+        let mut p = ConnectParams::default();
+        parse_jdbc("jdbc:oracle:thin:@//db.example.org:1522/PDB1", &mut p);
+        assert_eq!((p.host.as_str(), p.port, p.service.as_str(), p.use_sid), ("db.example.org", 1522, "PDB1", false));
+        let mut p = ConnectParams::default();
+        parse_jdbc("jdbc:oracle:thin:@host:1521:ORCL", &mut p);
+        assert_eq!((p.host.as_str(), p.service.as_str(), p.use_sid), ("host", "ORCL", true));
+        let mut p = ConnectParams::default();
+        parse_jdbc("jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=h)))", &mut p);
+        assert_eq!(p.connect_string, "(DESCRIPTION=(ADDRESS=(HOST=h)))");
+    }
+
+    #[test]
+    fn config_roundtrip_has_no_password() {
+        let mut c = ConnConfig::new(Dialect::Oracle);
+        c.params.password = "secret".into();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("secret"));
+        let back: ConnConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.params.port, 1521);
+    }
+}

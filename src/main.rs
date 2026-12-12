@@ -1,0 +1,68 @@
+mod app;
+mod db;
+mod editor;
+mod export;
+mod grid;
+mod objview;
+mod sql;
+mod store;
+mod theme;
+mod tree;
+mod worksheet;
+
+use std::os::unix::process::CommandExt;
+
+/// Instant Client's libraries find each other only through the loader path,
+/// so start once more with it set when the client lives in a private folder.
+/// macOS needs nothing: ODPI-C loads the client from `lib_dir` there.
+#[cfg(not(target_os = "linux"))]
+fn ensure_oracle_lib_path() {}
+
+#[cfg(target_os = "linux")]
+fn ensure_oracle_lib_path() {
+    let Some(dir) = store::instant_client_dir() else { return };
+    let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+    if current.split(':').any(|p| std::path::Path::new(p) == dir) || std::env::var_os("HEMATITE_REEXEC").is_some() {
+        return;
+    }
+    let path = if current.is_empty() { dir.display().to_string() } else { format!("{}:{current}", dir.display()) };
+    if let Ok(exe) = std::env::current_exe() {
+        let err = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("LD_LIBRARY_PATH", path)
+            .env("HEMATITE_REEXEC", "1")
+            .exec();
+        eprintln!("hematite: could not restart with the Oracle client path: {err}");
+    }
+}
+
+/// Replace this process with a fresh one (after installing Instant Client).
+pub fn restart() {
+    if let Ok(exe) = std::env::current_exe() {
+        let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env_remove("HEMATITE_REEXEC").exec();
+        eprintln!("hematite: restart failed: {err}");
+    }
+}
+
+fn main() -> eframe::Result {
+    ensure_oracle_lib_path();
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Hematite")
+        .with_app_id("hematite")
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([720.0, 480.0])
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/hematite-256.png")).unwrap_or_default());
+    // the top bar is the title bar: macOS keeps its traffic lights over it,
+    // elsewhere the window is undecorated (GNOME draws no title bar for Wayland apps)
+    let viewport = if cfg!(target_os = "macos") {
+        viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false)
+    } else {
+        viewport.with_decorations(false)
+    };
+    let options = eframe::NativeOptions {
+        viewport,
+        persist_window: true,
+        ..Default::default()
+    };
+    eframe::run_native("Hematite", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}

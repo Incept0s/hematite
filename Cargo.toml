@@ -1,0 +1,32 @@
+[package]
+name = "hematite"
+version = "0.1.0"
+edition = "2024"
+description = "SQL workbench for Oracle and PostgreSQL"
+license = "MIT"
+rust-version = "1.95"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit", "persistence"] }
+egui = "0.38"
+egui_extras = { version = "0.38", default-features = false }
+egui_dock = { version = "0.23", features = ["serde"] }
+egui-phosphor = "0.15"
+oracle = "0.6"
+postgres = "0.19"
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sqlformat = "0.5"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

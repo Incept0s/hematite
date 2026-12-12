@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hematite
+GenericName=SQL Workbench
+Comment=Query and browse Oracle and PostgreSQL databases
+Exec=hematite
+Icon=hematite
+Terminal=false
+Categories=Development;Database;
+Keywords=SQL;Oracle;PostgreSQL;database;query;
+StartupWMClass=hematite
