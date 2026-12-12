@@ -1705,6 +1705,12 @@ impl App {
             });
             ui.add_space(8.0);
             ui.label(RichText::new("Fonts: Inter and JetBrains Mono (SIL Open Font License 1.1). Icons: Phosphor (MIT).").small().weak());
+            // the font licenses ask for their text to ship with every copy; this is that copy
+            egui::CollapsingHeader::new("Third-party licenses").show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(include_str!("../THIRD-PARTY-NOTICES.txt")).small()).wrap());
+                });
+            });
         });
         self.s.about_open = open;
     }

@@ -382,7 +382,9 @@ building, the test databases and the code layout.
 Copyright © 2026 Incept0s. Licensed under the [MIT License](LICENSE).
 Hematite ships the [Inter](https://rsms.me/inter/) and
 [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts under the SIL Open
-Font License 1.1 (license texts in [assets/fonts](assets/fonts)) and
-[Phosphor](https://phosphoricons.com) icons under the MIT License.
+Font License 1.1 and [Phosphor](https://phosphoricons.com) icons under the MIT
+License, plus the fallback fonts that egui bundles. Their full license texts are
+in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), in every package, and in
+**Hematite → About Hematite → Third-party licenses**.
 Oracle, PostgreSQL and MySQL are trademarks of their owners; Hematite is not
 affiliated with them.

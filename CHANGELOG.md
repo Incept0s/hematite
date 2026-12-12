@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.2.1 (2026-12-12)
+## 0.2.1 (2026-12-13)
 
-A polish release: type, icons, contrast and alignment.
+A polish release: type, icons, contrast and alignment, and the license texts
+of the bundled fonts.
 
 * Inter and JetBrains Mono are built in, so every desktop gets the same type
   (the desktop's own fonts stay as a fallback for other scripts). Text is a
@@ -12,8 +13,10 @@ A polish release: type, icons, contrast and alignment.
 * Contrast: fields and buttons have a visible edge; checkboxes and radio
   buttons have a 3:1 outline and fill with the accent colour when ticked.
 * Text in fields lines up with the labels beside it.
-* The worksheet toolbar shows icons only when the window is too narrow for its
-  labels, instead of wrapping onto a second line.
+* The worksheet toolbar fits down to the smallest window, with the sidebar
+  open: it shows icons only when its labels do not fit, then moves Auto-commit
+  and the file tools, then the run and transaction buttons, into a "more" (…)
+  menu, instead of wrapping onto a second line or clipping.
 * Long names in the sidebar end with "…" instead of being cut off.
 * The find bar, object viewer and notebook line up with the toolbar; dialog
   fields reach the right edge; the New table form has one label column.
@@ -24,6 +27,11 @@ A polish release: type, icons, contrast and alignment.
 * Debugger: source lines are spaced like the editor and long lines scroll.
 * No scroll bar over the tabs when many tabs are open.
 * Drop and End session prompts show their SQL as code; About names MySQL.
+* Third-party licenses: the full license texts of the bundled fonts (Inter,
+  JetBrains Mono, Phosphor and egui's fallback fonts) are in
+  THIRD-PARTY-NOTICES.txt, in every package, and under
+  **Hematite → About Hematite → Third-party licenses**.
+* README screenshots and the social preview show the new look.
 
 ## 0.2.0 (2026-12-12)
 

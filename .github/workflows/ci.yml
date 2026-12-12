@@ -43,7 +43,7 @@ jobs:
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           d=hematite-$v-linux-x86_64
           mkdir -p $d
-          cp target/release/hematite install.sh README.md LICENSE $d/
+          cp target/release/hematite install.sh README.md LICENSE THIRD-PARTY-NOTICES.txt $d/
           cp -r assets $d/
           tar czf $d.tar.gz $d
           cargo install cargo-generate-rpm cargo-deb --locked
@@ -59,7 +59,7 @@ jobs:
             pacman -Syu --noconfirm --needed base-devel >/dev/null
             useradd -m b
             mkdir /home/b/h
-            cd /src && cp -r --parents Cargo.toml LICENSE README.md assets packaging target/release/hematite /home/b/h/
+            cd /src && cp -r --parents Cargo.toml LICENSE THIRD-PARTY-NOTICES.txt README.md assets packaging target/release/hematite /home/b/h/
             chown -R b /home/b/h
             su b -c "cd ~/h/packaging/arch && makepkg"
             cp /home/b/h/packaging/arch/*.pkg.tar.zst /out/'

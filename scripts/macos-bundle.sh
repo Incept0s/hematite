@@ -8,6 +8,7 @@ app=$out/Hematite.app
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/hematite "$app/Contents/MacOS/hematite"
+cp LICENSE THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/"
 
 # icon set: 16..512 points at 1x and 2x
 set_dir=$out/hematite.iconset

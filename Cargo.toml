@@ -60,6 +60,7 @@ assets = [
     { source = "assets/hematite-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/hematite.png", mode = "644" },
     { source = "assets/hematite-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/hematite.png", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/licenses/hematite/LICENSE", mode = "644", doc = true },
+    { source = "THIRD-PARTY-NOTICES.txt", dest = "/usr/share/licenses/hematite/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/hematite/README.md", mode = "644", doc = true },
 ]
 
@@ -89,6 +90,7 @@ assets = [
     ["assets/hematite-256.png", "usr/share/icons/hicolor/256x256/apps/hematite.png", "644"],
     ["assets/hematite-512.png", "usr/share/icons/hicolor/512x512/apps/hematite.png", "644"],
     ["README.md", "usr/share/doc/hematite/README.md", "644"],
+    ["THIRD-PARTY-NOTICES.txt", "usr/share/doc/hematite/THIRD-PARTY-NOTICES.txt", "644"],
 ]
 
 [profile.release]
