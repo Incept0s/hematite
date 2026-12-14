@@ -31,7 +31,7 @@ impl From<postgres::Error> for DbError {
                     Some(ErrorPosition::Original(p)) => Some((*p as usize).saturating_sub(1)),
                     _ => None,
                 };
-                DbError { msg, offset }
+                DbError::at(msg, offset)
             }
             None => DbError::new(e.to_string()),
         }

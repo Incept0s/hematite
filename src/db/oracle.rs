@@ -10,7 +10,7 @@ use std::sync::Arc;
 impl From<ora::Error> for DbError {
     fn from(e: ora::Error) -> Self {
         let offset = e.db_error().map(|d| d.offset() as usize).filter(|o| *o > 0);
-        DbError { msg: e.to_string().trim_start_matches("OCI Error: ").to_string(), offset }
+        DbError::at(e.to_string().trim_start_matches("OCI Error: ").to_string(), offset)
     }
 }
 
@@ -39,12 +39,13 @@ pub fn connect_string(p: &ConnectParams) -> String {
     if !p.connect_string.trim().is_empty() {
         p.connect_string.trim().to_string()
     } else if p.use_sid {
+        // EXPIRE_TIME: a keepalive probe every minute, so firewalls and routers do not drop an idle connection
         format!(
-            "(DESCRIPTION=(CONNECT_TIMEOUT=15)(ADDRESS=(PROTOCOL=TCP)(HOST={})(PORT={}))(CONNECT_DATA=(SID={})))",
+            "(DESCRIPTION=(CONNECT_TIMEOUT=15)(EXPIRE_TIME=1)(ADDRESS=(PROTOCOL=TCP)(HOST={})(PORT={}))(CONNECT_DATA=(SID={})))",
             p.host, p.port, p.service
         )
     } else {
-        format!("//{}:{}/{}?connect_timeout=15", p.host, p.port, p.service)
+        format!("//{}:{}/{}?connect_timeout=15&expire_time=1", p.host, p.port, p.service)
     }
 }
 
@@ -262,6 +263,17 @@ impl Db for Ora {
             self.cursor = None;
         }
         r
+    }
+
+    fn describe(&mut self, target: &str) -> R<Table> {
+        // what SQL*Plus DESC shows, read from the cursor: one round trip instead of the slow ALL_* views
+        let rs = self.conn.query(&format!("SELECT * FROM {target} WHERE 1 = 0"), &[])?;
+        let rows = rs
+            .column_info()
+            .iter()
+            .map(|c| vec![Some(c.name().to_string()), Some(c.oracle_type().to_string()), Some(if c.nullable() { "Y" } else { "N" }.into())])
+            .collect();
+        Ok(Table { cols: Vec::new(), rows })
     }
 
     fn query(&mut self, sql: &str, params: &[&str]) -> R<Table> {

@@ -8,7 +8,7 @@ pub mod pg;
 use crate::sql::Dialect;
 use serde::{Deserialize, Serialize};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 
@@ -46,8 +46,22 @@ pub struct DbError {
 
 impl DbError {
     pub fn new(msg: impl Into<String>) -> Self {
-        DbError { msg: msg.into(), offset: None }
+        Self::at(msg.into(), None)
     }
+
+    /// Every error is built here, so a lost connection marks its session even
+    /// when the error is then shown as a statement's result.
+    pub fn at(msg: String, offset: Option<usize>) -> Self {
+        if is_lost(&msg) {
+            LOST.set(true);
+        }
+        DbError { msg, offset }
+    }
+}
+
+thread_local! {
+    /// This thread built an [`is_lost`] error; the session thread checks it after each job.
+    static LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl std::fmt::Display for DbError {
@@ -197,6 +211,29 @@ pub trait Db: Send {
     fn source(&mut self, obj: &ObjRef, body: bool) -> R<String>;
     /// Names of tables, views and other objects for completion.
     fn completion_names(&mut self) -> R<Vec<String>>;
+    /// Columns of `target` as (name, type, nullable "Y"/"N"), for Oracle's DESCRIBE.
+    fn describe(&mut self, target: &str) -> R<Table> {
+        Err(DbError::new(format!("DESCRIBE {target}: not supported for this database")))
+    }
+}
+
+/// Errors after which the connection is gone and only a new one helps.
+pub fn is_lost(msg: &str) -> bool {
+    const CODES: [&str; 12] = [
+        "ORA-03113", // end-of-file on communication channel
+        "ORA-03114", // not connected to ORACLE
+        "ORA-03135", // connection lost contact
+        "ORA-02396", // exceeded maximum idle time
+        "ORA-00028", // your session has been killed
+        "ORA-01012", // not logged on
+        "DPI-1010",  // not connected
+        "DPI-1080",  // connection was closed
+        "server closed the connection unexpectedly",
+        "connection closed",
+        "MySQL server has gone away",
+        "Lost connection to MySQL server",
+    ];
+    CODES.iter().any(|c| msg.contains(c))
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -274,6 +311,8 @@ type Job = Box<dyn FnOnce(&mut dyn Db) + Send>;
 pub struct Session {
     tx: Sender<Job>,
     busy: Arc<AtomicUsize>,
+    /// Set when a job hits an [`is_lost`] error.
+    lost: Arc<AtomicBool>,
     canceller: Canceller,
     pub dialect: Dialect,
     pub banner: String,
@@ -332,7 +371,7 @@ impl Session {
                 };
                 let (job_tx, job_rx) = mpsc::channel::<Job>();
                 let session =
-                    Session { tx: job_tx, busy: Arc::new(AtomicUsize::new(0)), canceller: cancel, dialect, banner, schema };
+                    Session { tx: job_tx, busy: Arc::new(AtomicUsize::new(0)), lost: Arc::default(), canceller: cancel, dialect, banner, schema };
                 let _ = tx.send(Ok(session));
                 ctx.request_repaint();
                 // runs until every Session handle (and so the sender) is gone
@@ -352,10 +391,15 @@ impl Session {
     ) -> Task<T> {
         let (tx, rx) = mpsc::channel();
         let busy = self.busy.clone();
+        let lost = self.lost.clone();
         let ctx = ctx.clone();
         busy.fetch_add(1, Ordering::SeqCst);
         let job: Job = Box::new(move |db| {
+            LOST.set(false);
             let r = catch_unwind(AssertUnwindSafe(|| f(db))).unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
+            if LOST.take() {
+                lost.store(true, Ordering::SeqCst);
+            }
             busy.fetch_sub(1, Ordering::SeqCst);
             let _ = tx.send(r);
             ctx.request_repaint();
@@ -364,6 +408,11 @@ impl Session {
             self.busy.fetch_sub(1, Ordering::SeqCst);
         }
         Task(rx)
+    }
+
+    /// A job failed because the connection is gone.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     /// Interrupt the statement that is running now.

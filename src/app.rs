@@ -291,7 +291,19 @@ impl State {
             let name = self.conn_name(&id);
             let ctx = self.ctx.clone();
             let capture = self.store.settings.capture_output;
+            // a dead connection (network drop, killed session) is dropped; the next run connects again
+            let l = &self.conns[&id];
+            if l.main.as_ref().is_some_and(Session::is_lost) {
+                let gone = if l.tx_pending { " Uncommitted changes are gone." } else { "" };
+                self.disconnect(&id);
+                self.live(&id).error = Some("the connection was lost".into());
+                self.toast(format!("{name}: the connection was lost.{gone} The next run connects again."), ToastKind::Error);
+                continue;
+            }
             let live = self.conns.get_mut(&id).unwrap();
+            if live.meta.as_ref().is_some_and(Session::is_lost) {
+                live.meta = None;
+            }
             if let Some(r) = live.connecting.as_mut().and_then(|t| t.poll()) {
                 live.connecting = None;
                 match r {

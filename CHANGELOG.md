@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+* Oracle connections send a keepalive probe every minute (`expire_time=1`),
+  so firewalls and routers no longer drop them while idle. Before, a query on
+  such a connection hung for about 15 minutes.
+* A connection that is gone (ORA-03113, ORA-03135, a killed session, DPI-1010
+  and the like, or the PostgreSQL and MySQL equivalents) is marked as not
+  connected with a message; the next run connects again.
+* DESCRIBE reads the columns from the query itself instead of the ALL_* views:
+  one round trip, so it is fast on large shared databases too.
+
 ## 0.2.1 (2026-12-13)
 
 A polish release: type, icons, contrast and alignment, and the license texts

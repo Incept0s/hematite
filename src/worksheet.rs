@@ -194,18 +194,18 @@ fn sqlplus(db: &mut dyn Db, sql: &str, words: &[String], serveroutput: &mut Opti
         "EXEC" | "EXECUTE" => db.exec(&format!("BEGIN {}; END;", rest(1)), &[], fetch),
         "DESC" | "DESCRIBE" => {
             let target = rest(1);
-            let (schema, name) = match target.split_once('.') {
-                Some((s, n)) => (Some(norm(s)), norm(n)),
-                None => (None, norm(&target)),
-            };
-            let schema = match schema {
-                Some(s) => s,
-                None => db.query("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual", &[])?.text(0, 0).to_string(),
-            };
-            let cols = db.info(&ObjRef { kind: ObjKind::Table, schema, name: name.clone() }, crate::db::InfoTab::Columns)?;
-            if cols.rows.is_empty() {
-                return Err(crate::db::DbError::new(format!("ERROR: object {name} does not exist")));
+            if target.is_empty() {
+                return Err(crate::db::DbError::new("Usage: DESCRIBE table, view or synonym"));
             }
+            let cols = db.describe(&target).map_err(|e| {
+                if e.msg.contains("ORA-00942") {
+                    crate::db::DbError::new(format!("ERROR: object {target} does not exist"))
+                } else if e.msg.contains("ORA-04044") {
+                    crate::db::DbError::new(format!("ERROR: DESCRIBE shows tables, views and synonyms; {target} is none of them"))
+                } else {
+                    e
+                }
+            })?;
             let mk = |n: &str| crate::db::Col { name: n.into(), ty: String::new(), numeric: false };
             let rows = (0..cols.rows.len())
                 .map(|r| {
@@ -222,11 +222,6 @@ fn sqlplus(db: &mut dyn Db, sql: &str, words: &[String], serveroutput: &mut Opti
     }
 }
 
-/// Oracle folds unquoted names to upper case.
-fn norm(name: &str) -> String {
-    let n = name.trim();
-    if n.starts_with('"') { n.trim_matches('"').to_string() } else { n.to_uppercase() }
-}
 
 /// What a successful statement does to the open transaction.
 fn tx_effect(sql: &str, d: Dialect, autocommit: bool) -> Option<bool> {
@@ -1367,5 +1362,38 @@ mod tests {
             rows: vec![vec![Some("10".into()), Some("x".into())], vec![Some("2".into()), None]],
         };
         assert_eq!(text_table(&t, ""), "ID NAME\n-- ----\n10 x\n 2\n");
+    }
+
+    #[test]
+    fn lost_connection_errors() {
+        assert!(crate::db::is_lost("ORA-03113: end-of-file on communication channel"));
+        assert!(crate::db::is_lost("DPI-1080: connection was closed by ORA-3113"));
+        assert!(crate::db::is_lost("ERROR 2013 (HY000): Lost connection to MySQL server during query"));
+        assert!(!crate::db::is_lost("ORA-00942: table or view does not exist"));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_describe() {
+        use crate::db::ConnectParams;
+        let p = ConnectParams {
+            dialect: Some(Dialect::Oracle),
+            host: "127.0.0.1".into(),
+            port: 1521,
+            service: "FREEPDB1".into(),
+            user: "demo".into(),
+            password: "demo".into(),
+            ..Default::default()
+        };
+        let mut ora = crate::db::oracle::connect(&p).unwrap().db;
+        let out = |db: &mut dyn Db, sql: &str| match exec_step(db, sql, &[], 50, None).unwrap().outcome {
+            Ok(Outcome::Done(t)) => t,
+            other => panic!("{sql}: {:?}", other.err().map(|e| e.msg)),
+        };
+        let t = out(ora.as_mut(), "DESCRIBE emp");
+        assert!(t.contains("EMPNO") && t.contains("NOT NULL") && t.contains("NUMBER(4)"), "{t}");
+        assert!(out(ora.as_mut(), "desc demo.dept;").contains("DNAME"));
+        let err = exec_step(ora.as_mut(), "DESCRIBE no_such_table", &[], 50, None).unwrap().outcome.err().unwrap();
+        assert_eq!(err.msg, "ERROR: object no_such_table does not exist");
     }
 }
