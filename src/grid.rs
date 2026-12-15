@@ -608,12 +608,16 @@ impl Grid {
         let mut apply = false;
         egui::Window::new(format!("Value of {name}")).collapsible(false)
             .id(self.id.with("viewer"))
-            .open(&mut open)
+            .title_bar(false)
+            .frame(theme::dialog_frame(ctx))
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .default_size([560.0, 340.0])
             .collapsible(false)
             .show(ctx, |ui| {
+                if theme::title_bar(ui, format!("Value of {name}"), true) {
+                    open = false;
+                }
                 ui.horizontal(|ui| {
                     if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
                         ui.ctx().copy_text(text.clone());
@@ -713,7 +717,9 @@ impl ExportDlg {
         let mut ev = ExportEvent::Open;
         theme::modal(("export", grid.id), ctx).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Export rows");
+            if theme::title_bar(ui, "Export rows", true) {
+                ev = ExportEvent::Close;
+            }
             let more = if grid.more { " Only the rows fetched so far are exported; use Fetch all first for everything." } else { "" };
             ui.label(RichText::new(format!("{} rows, with the current filter and sort.{more}", grid.order.len())).weak());
             ui.add_space(8.0);

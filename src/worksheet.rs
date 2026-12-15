@@ -1191,7 +1191,9 @@ impl Worksheet {
         let (mut ok, mut cancel) = (false, false);
         theme::modal(("binds", self.id), ctx).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading("Enter binds");
+            if theme::title_bar(ui, "Enter binds", true) {
+                cancel = true;
+            }
             ui.label(RichText::new(bp.item.sql.lines().next().unwrap_or("")).monospace().weak());
             ui.add_space(6.0);
             egui::Grid::new("binds").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {

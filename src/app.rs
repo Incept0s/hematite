@@ -1203,7 +1203,9 @@ impl App {
         let title = if d.is_new { "New connection" } else { "Edit connection" };
         theme::modal("conn_dialog", ctx).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading(title);
+            if theme::title_bar(ui, title, true) {
+                close = true;
+            }
             ui.add_space(8.0);
             let p = theme::of(ui);
             let mut dialect = d.cfg.dialect();
@@ -1439,7 +1441,9 @@ impl App {
         let (mut ok, mut cancel) = (false, false);
         theme::modal("password", ctx).show(ctx, |ui| {
             ui.set_width(360.0);
-            ui.heading("Password");
+            if theme::title_bar(ui, "Password", true) {
+                cancel = true;
+            }
             ui.label(RichText::new(name).weak());
             ui.add_space(8.0);
             let r = ui.add(crate::theme::line_edit(&mut pp.password).password(true).desired_width(f32::INFINITY));
@@ -1484,7 +1488,9 @@ impl App {
         let mut cancel = false;
         theme::modal("confirm", ctx).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.heading(&c.title);
+            if theme::title_bar(ui, &c.title, true) {
+                cancel = true;
+            }
             ui.add_space(4.0);
             ui.label(&c.text);
             if !c.code.is_empty() {
@@ -1535,7 +1541,11 @@ impl App {
         let mut open = true;
         let mut insert = None;
         let mut clear = false;
-        egui::Window::new("SQL history").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).default_size([720.0, 460.0]).show(ctx, |ui| {
+        egui::Window::new("SQL history").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).default_size([720.0, 460.0]).show(ctx, |ui| {
+            if theme::title_bar(ui, "SQL history", true) {
+                open = false;
+            }
+            ui.add_space(6.0);
             let p = theme::of(ui);
             ui.horizontal(|ui| {
                 ui.add(crate::theme::line_edit(&mut self.s.history_filter).hint_text("Search").desired_width(280.0));
@@ -1591,7 +1601,11 @@ impl App {
         }
         let mut open = true;
         let before = self.s.store.settings.clone();
-        egui::Window::new("Settings").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Settings").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).resizable(false).show(ctx, |ui| {
+            if theme::title_bar(ui, "Settings", true) {
+                open = false;
+            }
+            ui.add_space(6.0);
             let st = &mut self.s.store.settings;
             egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 ui.label("Rows per fetch");
@@ -1675,32 +1689,86 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Keyboard shortcuts").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).show(ctx, |ui| {
-            egui::Grid::new("keys").num_columns(2).striped(true).spacing([24.0, 6.0]).show(ui, |ui| {
-                for (k, what) in [
-                    ("Ctrl+Enter", "Run statement at cursor or selection"),
-                    ("F5 / Ctrl+Shift+Enter", "Run script"),
-                    ("F10 / Ctrl+E", "Explain plan"),
-                    ("F6", "Autotrace (runs the statement)"),
-                    ("F11 / F12", "Commit / Roll back"),
-                    ("Ctrl+Space", "Complete names and keywords"),
-                    ("Ctrl+Shift+F", "Format statement or selection"),
-                    ("Ctrl+/", "Comment or uncomment lines"),
-                    ("Ctrl+'", "Cycle case of selection"),
-                    ("Tab / Shift+Tab", "Indent / unindent lines"),
-                    ("Ctrl+F / Ctrl+H / F3", "Find / replace / find next"),
-                    ("Ctrl+N / Ctrl+O", "New worksheet / open file"),
-                    ("Ctrl+S / Ctrl+Shift+S", "Save / save as"),
-                    ("Ctrl+W", "Close tab"),
-                    ("F8", "SQL history"),
-                    ("F5 / F10 / F11 / Shift+F11", "Debugger: continue, step over, into, out"),
-                    ("Ctrl+B", "Toggle sidebar"),
-                    ("Ctrl+C in a grid", "Copy selected cells"),
-                    ("Double-click a cell", "Edit (table data) or view value"),
-                ] {
-                    ui.label(RichText::new(theme::keys(k)).monospace());
-                    ui.label(what);
-                    ui.end_row();
+        egui::Window::new("Keyboard shortcuts").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).resizable(false).show(ctx, |ui| {
+            if theme::title_bar(ui, "Keyboard shortcuts", true) {
+                open = false;
+            }
+            // one action per row; "A / B" means either key does it
+            let groups: [(&str, &[(&str, &str)]); 5] = [
+                (
+                    "Run",
+                    &[
+                        ("Ctrl+Enter", "Run statement at cursor or selection"),
+                        ("F5 / Ctrl+Shift+Enter", "Run as script"),
+                        ("F10 / Ctrl+E", "Explain plan"),
+                        ("F6", "Autotrace (runs the statement)"),
+                        ("F11", "Commit"),
+                        ("F12", "Roll back"),
+                        ("F8", "SQL history"),
+                    ],
+                ),
+                (
+                    "Editor",
+                    &[
+                        ("Ctrl+Space", "Complete names and keywords"),
+                        ("Ctrl+Shift+F", "Format statement or selection"),
+                        ("Ctrl+/", "Comment or uncomment lines"),
+                        ("Ctrl+'", "Cycle case of the selection"),
+                        ("Tab", "Indent lines"),
+                        ("Shift+Tab", "Unindent lines"),
+                        ("Ctrl+F", "Find"),
+                        ("Ctrl+H", "Replace"),
+                        ("F3", "Find next"),
+                        ("Shift+F3", "Find previous"),
+                        ("Ctrl+Z", "Undo"),
+                        ("Ctrl+Shift+Z", "Redo"),
+                    ],
+                ),
+                (
+                    "Files and window",
+                    &[
+                        ("Ctrl+N", "New worksheet"),
+                        ("Ctrl+O", "Open file"),
+                        ("Ctrl+S", "Save"),
+                        ("Ctrl+Shift+S", "Save as"),
+                        ("Ctrl+W", "Close tab"),
+                        ("Ctrl+B", "Show or hide the sidebar"),
+                        ("Ctrl+Plus", "Larger editor text"),
+                        ("Ctrl+Minus", "Smaller editor text"),
+                        ("Ctrl+,", "Settings"),
+                        ("Ctrl+Q", "Quit"),
+                    ],
+                ),
+                ("Result grid", &[("Ctrl+C", "Copy selected cells"), ("Enter / F2", "Edit cell or view value"), ("Esc", "Stop editing")]),
+                ("Debugger", &[("F5", "Continue"), ("F10", "Step over"), ("F11", "Step into"), ("Shift+F11", "Step out")]),
+            ];
+            fn show(ui: &mut egui::Ui, groups: &[(&str, &[(&str, &str)])]) {
+                let muted = theme::of(ui).muted;
+                for (i, (group, items)) in groups.iter().enumerate() {
+                    ui.add_space(if i == 0 { 8.0 } else { 14.0 });
+                    ui.label(RichText::new(*group).font(theme::semibold(13.0)).color(muted));
+                    ui.add_space(2.0);
+                    egui::Grid::new(("keys", *group)).num_columns(2).min_col_width(205.0).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for (k, what) in *items {
+                            theme::key_combo(ui, k);
+                            ui.label(*what);
+                            ui.end_row();
+                        }
+                    });
+                }
+            }
+            let screen = ui.ctx().content_rect();
+            let max_h = (screen.height() - 180.0).max(200.0);
+            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
+                // two columns when the window is wide enough for them
+                if screen.width() >= 1100.0 {
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| show(ui, &groups[..2]));
+                        ui.add_space(36.0);
+                        ui.vertical(|ui| show(ui, &groups[2..]));
+                    });
+                } else {
+                    show(ui, &groups);
                 }
             });
         });
@@ -1712,14 +1780,17 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("About").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        egui::Window::new("About").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).resizable(false).collapsible(false).show(ctx, |ui| {
+            if theme::title_bar(ui, format!("Hematite {}", env!("CARGO_PKG_VERSION")), true) {
+                open = false;
+            }
+            ui.add_space(6.0);
             let p = theme::of(ui);
             // ~ for the home folder, as people write it
             let short = |path: PathBuf| match path.strip_prefix(store::home()) {
                 Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
                 Err(_) => path.display().to_string(),
             };
-            ui.heading(format!("Hematite {}", env!("CARGO_PKG_VERSION")));
             ui.label("SQL workbench for Oracle, PostgreSQL and MySQL, written in Rust with egui.");
             ui.hyperlink_to("github.com/Incept0s/hematite", "https://github.com/Incept0s/hematite");
             ui.add_space(8.0);
@@ -1758,7 +1829,9 @@ impl App {
         let busy = self.s.ic_setup.as_ref().is_some_and(|t| t.is_some());
         theme::modal("ic", ctx).show(ctx, |ui| {
             ui.set_width(480.0);
-            ui.heading("Oracle Instant Client");
+            if theme::title_bar(ui, "Oracle Instant Client", true) {
+                close = true;
+            }
             ui.add_space(4.0);
             match store::instant_client_dir() {
                 Some(dir) => {

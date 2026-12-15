@@ -66,7 +66,9 @@ impl TestDlg {
         theme::modal(("tests", &self.target), ctx).show(ctx, |ui| {
             ui.set_width(720.0);
             let p = theme::of(ui);
-            ui.heading(format!("Tests: {}", self.target));
+            if theme::title_bar(ui, format!("Tests: {}", self.target), true) {
+                open = false;
+            }
             if self.task.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
