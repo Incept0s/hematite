@@ -170,6 +170,8 @@ pub struct Settings {
     pub mono_font: Option<FontPick>,
     /// Main AI switch; off keeps `hematite mcp` from starting.
     pub ai: bool,
+    /// Ghost text from the local model (only while `ai` is on).
+    pub ai_complete: bool,
 }
 
 /// One face in a font file (a .ttc holds several).
@@ -205,6 +207,7 @@ impl Default for Settings {
             ui_font: None,
             mono_font: None,
             ai: false,
+            ai_complete: false,
         }
     }
 }

@@ -245,6 +245,14 @@ tables, explain and run **read-only** queries.
 AI features are off after a fresh install. Turn them on under **Settings → AI**
 first; while they are off, `hematite mcp` does not start.
 
+**Ghost text.** With AI on, **Settings → AI → Suggest the rest of the line**
+shows the rest of the line you type in grey; Tab accepts it, Esc drops it. It
+knows the columns of the tables in the statement and the other table names. A
+local model (Qwen2.5-Coder 1.5B, Apache 2.0) runs in llama.cpp's
+`llama-server` (MIT) on your computer: nothing is sent anywhere. Both are
+downloaded once (about 1.7 GB) from Hugging Face and GitHub and checked against
+pinned SHA-256 sums; the server needs about 2 GB of memory while it runs.
+
 ```bash
 claude mcp add hematite -- hematite mcp          # Claude Code
 ```

@@ -127,6 +127,9 @@ pub struct State {
     shortcuts_open: bool,
     about_open: bool,
     ic_setup: Option<Option<Task<PathBuf>>>,
+    /// Download of llama.cpp and the ghost text model, and its last error.
+    ghost_setup: Option<Task<()>>,
+    ghost_error: String,
     file_task: Option<Task<Option<PathBuf>>>,
     tree_filter: String,
     import: Option<crate::import::ImportDlg>,
@@ -542,6 +545,8 @@ impl App {
             shortcuts_open: false,
             about_open: false,
             ic_setup: None,
+            ghost_setup: None,
+            ghost_error: String::new(),
             updater: crate::update::Updater::new(),
             file_task: None,
             import: None,
@@ -1601,6 +1606,12 @@ impl App {
         }
         let mut open = true;
         let before = self.s.store.settings.clone();
+        if let Some(r) = self.s.ghost_setup.as_mut().and_then(|t| t.poll()) {
+            self.s.ghost_setup = None;
+            if let Err(e) = r {
+                self.s.ghost_error = e.msg;
+            }
+        }
         egui::Window::new("Settings").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).resizable(false).show(ctx, |ui| {
             if theme::title_bar(ui, "Settings", true) {
                 open = false;
@@ -1643,6 +1654,31 @@ impl App {
             ui.label(RichText::new("AI").font(crate::theme::semibold(13.0)).strong());
             theme::check(ui, &mut st.ai, "Allow AI features");
             ui.label(RichText::new("When off, the MCP server (hematite mcp) does not start, so AI tools such as Claude Code cannot see your connections.").color(p.muted));
+            ui.add_enabled_ui(st.ai, |ui| theme::check(ui, &mut st.ai_complete, "Suggest the rest of the line as you type (Tab accepts)"));
+            if st.ai && st.ai_complete && !crate::ghost::installed() {
+                if !crate::ghost::supported() {
+                    ui.label(RichText::new("Not available for this platform yet.").color(p.muted));
+                } else if self.s.ghost_setup.is_some() {
+                    let (done, total) = crate::ghost::progress();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Downloading… {} of {} MB", done >> 20, total >> 20));
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                } else {
+                    ui.label(
+                        RichText::new("Runs Qwen2.5-Coder 1.5B (Apache 2.0) with llama.cpp (MIT) on this computer; nothing is sent anywhere. Needs a one-time download of about 1.7 GB and about 2 GB of memory while it runs.")
+                            .color(p.muted),
+                    );
+                    if !self.s.ghost_error.is_empty() {
+                        ui.colored_label(p.err, &self.s.ghost_error);
+                    }
+                    if ui.button("Download").clicked() {
+                        self.s.ghost_error.clear();
+                        self.s.ghost_setup = Some(Task::spawn(ui.ctx(), || crate::ghost::install().map_err(crate::db::DbError::new)));
+                    }
+                }
+            }
             ui.add_space(6.0);
             ui.separator();
             let up = &mut self.s.updater;
@@ -1678,6 +1714,10 @@ impl App {
             let s = &self.s.store.settings;
             if (&s.ui_font, &s.mono_font) != (&before.ui_font, &before.mono_font) {
                 theme::install_fonts(ctx, s);
+            }
+            // the model holds about 2 GB while it runs
+            if !(s.ai && s.ai_complete) {
+                crate::ghost::stop();
             }
             self.s.store.save_settings();
         }
@@ -2026,6 +2066,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::ghost::stop();
 
         self.save_sheets();
     }

@@ -33,6 +33,10 @@ egui_plot = "0.39"
 # already in the tree through egui; reads family names of installed fonts
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# already in the tree; prctl so llama-server dies with Hematite
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 

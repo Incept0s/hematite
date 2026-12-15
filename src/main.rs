@@ -12,6 +12,7 @@ mod diagram;
 mod diff;
 mod editor;
 mod export;
+mod ghost;
 mod git;
 mod grid;
 mod import;

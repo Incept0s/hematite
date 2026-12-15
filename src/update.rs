@@ -132,7 +132,7 @@ fn sum_for(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-fn sha256(path: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256(path: &Path) -> std::io::Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     std::io::copy(&mut std::fs::File::open(path)?, &mut h)?;
