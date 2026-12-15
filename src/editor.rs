@@ -52,7 +52,9 @@ pub struct Editor {
     pub text: String,
     /// Selection as char indices (start, end); equal when nothing is selected.
     pub sel: (usize, usize),
-    pub error_line: Option<usize>,
+    /// Lines (from 0) where a statement failed, with the error's first line;
+    /// cleared by the next edit.
+    pub error_lines: Vec<(usize, String)>,
     pub find: Option<Find>,
     pub completion: Option<Completion>,
     set_sel: Option<(usize, usize)>,
@@ -131,7 +133,7 @@ fn line_end(s: &str, byte: usize) -> usize {
 
 impl Editor {
     pub fn new(id: Id, text: String) -> Editor {
-        Editor { id, text, sel: (0, 0), error_line: None, find: None, completion: None, set_sel: None, scroll_to: None, want_focus: false }
+        Editor { id, text, sel: (0, 0), error_lines: Vec::new(), find: None, completion: None, set_sel: None, scroll_to: None, want_focus: false }
     }
 
     pub fn cursor_byte(&self) -> usize {
@@ -501,12 +503,15 @@ impl Editor {
         let cursor_line = self.text[..self.cursor_byte().min(self.text.len())].matches('\n').count();
         let id = self.id;
         let scroll_to = self.scroll_to.take();
-        let error_line = self.error_line;
+        let error_lines = self.error_lines.clone();
         let scroll = egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| {
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
                 let job = highlighted(ui.ctx(), buf.as_str(), d, dark, font_size, fg);
                 ui.fonts_mut(|f| f.layout_job(job))
             };
+            // painted behind the text once the rows are known
+            let tint_idx = ui.painter().add(egui::Shape::Noop);
+            let mut tints = Vec::new();
             let te = egui::TextEdit::multiline(&mut self.text)
                 .id(id)
                 .font(font.clone())
@@ -528,8 +533,23 @@ impl Editor {
             let mut new_line = true;
             for row in &te.galley.rows {
                 let y = gpos.y + row.rect().min.y;
+                let this = if new_line { line } else { line - 1 };
+                let error = error_lines.iter().find(|(l, _)| *l == this);
+                if let Some((_, msg)) = error
+                    && y + row_h >= clip.top()
+                    && y <= clip.bottom()
+                {
+                    // red, not the orange accent: that is the selection colour
+                    let r = egui::Rect::from_min_max(egui::pos2(clip.left() + gutter - 8.0, y), egui::pos2(clip.right(), y + row_h));
+                    tints.push(egui::Shape::rect_filled(r, 0.0, p.err.gamma_multiply(0.16)));
+                    // the message after the line's last row, like VS Code's Error Lens
+                    if row.ends_with_newline || std::ptr::eq(row, te.galley.rows.last().unwrap()) {
+                        let at = egui::pos2(gpos.x + row.rect().max.x + 3.0 * char_w, gpos.y + row.rect().center().y);
+                        painter.text(at, egui::Align2::LEFT_CENTER, msg, font.clone(), p.err);
+                    }
+                }
                 if new_line && y + row_h >= clip.top() && y <= clip.bottom() {
-                    let (text, color) = if Some(line) == error_line {
+                    let (text, color) = if error_lines.iter().any(|(l, _)| *l == line) {
                         (icon::WARNING_CIRCLE.to_string(), p.err)
                     } else if line == cursor_line {
                         ((line + 1).to_string(), fg)
@@ -547,6 +567,7 @@ impl Editor {
                     break;
                 }
             }
+            ui.painter().set(tint_idx, egui::Shape::Vec(tints));
             if let Some(c) = scroll_to {
                 let r = te.galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
                 ui.scroll_to_rect(r.expand(row_h * 2.0), None);
@@ -554,6 +575,17 @@ impl Editor {
             te
         });
         let te = scroll.inner;
+        let mut inserted = false;
+        te.response.context_menu(|ui| {
+            ui.label(egui::RichText::new("Insert snippet").color(theme::pal(dark).muted));
+            crate::snippets::menu(ui, d, |sql| {
+                // at the cursor, never over a selection: a right-click can select a word
+                let c = self.cursor_byte();
+                self.replace_bytes(c, c, sql, c + sql.len(), c + sql.len());
+                self.want_focus = true;
+                inserted = true;
+            });
+        });
         if let Some(r) = te.cursor_range {
             self.sel = (r.secondary.index.0, r.primary.index.0);
         }
@@ -561,9 +593,9 @@ impl Editor {
             self.completion = None;
         }
         let changed = te.response.changed();
-        out.changed = changed || edited;
+        out.changed = changed || edited || inserted;
         if out.changed {
-            self.error_line = None;
+            self.error_lines.clear();
         }
         // completion: on request, after typing a dot, and while the popup is open
         let typed_dot = changed && self.text[..self.cursor_byte()].ends_with('.');

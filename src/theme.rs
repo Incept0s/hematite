@@ -2,10 +2,12 @@
 //! the same type), Phosphor icons, one rust accent (the app is named after an
 //! iron oxide), light and dark.
 
-use crate::store::{Settings, ThemePref};
+use crate::store::{FontFace, FontPick, Settings, ThemePref};
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme, ThemePreference, Visuals};
 use std::process::Command;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Once, OnceLock};
 
 #[derive(Clone, Copy)]
 pub struct Pal {
@@ -157,7 +159,116 @@ fn add_font(fonts: &mut FontDefinitions, name: &str, data: FontData, families: &
     }
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
+/// Folders that hold installed fonts.
+// shortcut: fixed folders, not fontconfig's list; ask `fc-list` if fonts elsewhere go missing on Linux
+fn font_dirs() -> Vec<PathBuf> {
+    let home = crate::store::home();
+    if cfg!(target_os = "macos") {
+        vec!["/System/Library/Fonts".into(), "/Library/Fonts".into(), home.join("Library/Fonts")]
+    } else if cfg!(windows) {
+        let mut v = vec![PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")];
+        v.extend(std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft\\Windows\\Fonts")));
+        v
+    } else {
+        let data = std::env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
+        vec!["/usr/share/fonts".into(), "/usr/local/share/fonts".into(), data.join("fonts"), home.join(".fonts")]
+    }
+}
+
+/// Every font family under `dirs`, sorted by name. Reads each file, so it is slow.
+fn scan_fonts(dirs: &[PathBuf]) -> Vec<FontPick> {
+    use skrifa::{MetadataProvider, attribute::Style, instance::{LocationRef, Size}, raw::FileRef, string::StringId};
+    // family -> (face, weight, upright, mono) of every face found
+    let mut faces: BTreeMap<String, Vec<(FontFace, f32, bool, bool)>> = BTreeMap::new();
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(file) = FileRef::new(&bytes) else { continue };
+            for (index, font) in file.fonts().enumerate() {
+                let Ok(font) = font else { continue };
+                let name = |id| font.localized_strings(id).english_or_first().map(|s| s.chars().collect::<String>());
+                let Some(family) = name(StringId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| name(StringId::FAMILY_NAME)) else { continue };
+                // macOS hides its private system faces behind a leading dot
+                if family.is_empty() || family.starts_with('.') {
+                    continue;
+                }
+                let a = font.attributes();
+                let mono = font.metrics(Size::unscaled(), LocationRef::default()).is_monospace;
+                let face = FontFace { file: path.clone(), index: index as u32 };
+                faces.entry(family).or_default().push((face, a.weight.value(), a.style == Style::Normal, mono));
+            }
+        }
+    }
+    let closest = |list: &[(FontFace, f32, bool, bool)], want: f32, range: std::ops::RangeInclusive<f32>| {
+        list.iter().filter(|f| f.2 && range.contains(&f.1)).min_by(|a, b| (a.1 - want).abs().total_cmp(&(b.1 - want).abs())).map(|f| f.0.clone())
+    };
+    faces
+        .into_iter()
+        .filter_map(|(family, list)| {
+            let regular = closest(&list, 400.0, 1.0..=1000.0)?;
+            let mono = list.iter().any(|f| f.0 == regular && f.3);
+            Some(FontPick { semibold: closest(&list, 600.0, 550.0..=700.0), family, regular, mono })
+        })
+        .collect()
+}
+
+static FONT_LIST: OnceLock<Vec<FontPick>> = OnceLock::new();
+static FONT_SCAN: Once = Once::new();
+
+/// Installed font families; the first call starts a scan on a background
+/// thread and gives None until it is done.
+pub fn installed_fonts(ctx: &egui::Context) -> Option<&'static [FontPick]> {
+    FONT_SCAN.call_once(|| {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = FONT_LIST.set(scan_fonts(&font_dirs()));
+            ctx.request_repaint();
+        });
+    });
+    FONT_LIST.get().map(Vec::as_slice)
+}
+
+/// Settings dropdown for a font family; None stands for the bundled font.
+pub fn font_picker(ui: &mut egui::Ui, id: &str, pick: &mut Option<FontPick>, builtin: &str, mono_only: bool) {
+    let list = installed_fonts(ui.ctx());
+    let shown = pick.as_ref().map_or(builtin, |f| f.family.as_str());
+    egui::ComboBox::from_id_salt(id).selected_text(shown).width(220.0).height(320.0).show_ui(ui, |ui| {
+        if ui.selectable_label(pick.is_none(), builtin).clicked() {
+            *pick = None;
+        }
+        let Some(list) = list else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking for installed fonts…");
+            });
+            return;
+        };
+        for f in list.iter().filter(|f| !mono_only || f.mono) {
+            if ui.selectable_label(pick.as_ref().is_some_and(|p| p.family == f.family), &f.family).clicked() {
+                *pick = Some(f.clone());
+            }
+        }
+    });
+}
+
+/// A face of an installed font, at `weight` if it is a variable font.
+fn face_data(face: &FontFace, weight: f32) -> Option<FontData> {
+    let bytes = std::fs::read(&face.file).ok()?;
+    let coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+    Some(FontData::from_blob(Arc::new(bytes), face.index).tweak(egui::FontTweak { coords, ..Default::default() }))
+}
+
+pub fn install_fonts(ctx: &egui::Context, s: &Settings) {
     let mut fonts = FontDefinitions::default();
     let semibold = FontFamily::Name(SEMIBOLD.into());
     // the desktop's fonts stay as fallbacks for scripts Inter and JetBrains Mono lack
@@ -171,9 +282,19 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     add_font(&mut fonts, "inter", FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")), &[FontFamily::Proportional]);
     add_font(&mut fonts, "jetbrains-mono", FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")), &[FontFamily::Monospace]);
+    // a picked font goes ahead of the bundled one, which stays as a fallback (or if the file is gone)
+    if let Some(data) = s.ui_font.as_ref().and_then(|f| face_data(&f.regular, 400.0)) {
+        add_font(&mut fonts, "picked-ui", data, &[FontFamily::Proportional]);
+    }
+    if let Some(data) = s.mono_font.as_ref().and_then(|f| face_data(&f.regular, 400.0)) {
+        add_font(&mut fonts, "picked-mono", data, &[FontFamily::Monospace]);
+    }
     let rest = fonts.families[&FontFamily::Proportional].clone();
     fonts.families.insert(semibold.clone(), rest);
     add_font(&mut fonts, "inter-semibold", FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")), std::slice::from_ref(&semibold));
+    if let Some(data) = s.ui_font.as_ref().and_then(|f| face_data(f.semibold.as_ref().unwrap_or(&f.regular), 600.0)) {
+        add_font(&mut fonts, "picked-ui-semibold", data, std::slice::from_ref(&semibold));
+    }
     let icons = FontData::from_owned(icon_font()).tweak(egui::FontTweak { y_offset_factor: 0.1, ..Default::default() });
     add_font(&mut fonts, "phosphor", icons, &[FontFamily::Proportional, FontFamily::Monospace, semibold]);
     ctx.set_fonts(fonts);
@@ -255,7 +376,80 @@ fn visuals(dark: bool) -> Visuals {
     v
 }
 
+/// Buttons and check boxes keep their idle look under the pointer; [`hover_veil`]
+/// fades the hover in and out instead of egui's switch from one frame to the next.
+struct CalmHover;
+
+impl CalmHover {
+    fn args<'a>(a: &egui::widget_style::StyleArgs<'a>) -> egui::widget_style::StyleArgs<'a> {
+        use egui::widget_style::{StyleArgs, WidgetState};
+        let state = if a.state == WidgetState::Hovered { WidgetState::Inactive } else { a.state };
+        StyleArgs { classes: a.classes, state, stack: a.stack, style: a.style, ctx: a.ctx }
+    }
+}
+
+impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for CalmHover {
+    fn style(&mut self, a: &egui::widget_style::StyleArgs<'_>) -> egui::widget_style::ButtonStyle {
+        egui::theme::DefaultStyle.style(&Self::args(a))
+    }
+}
+
+impl egui::theme::StyleProvider<egui::widget_style::CheckboxStyle> for CalmHover {
+    fn style(&mut self, a: &egui::widget_style::StyleArgs<'_>) -> egui::widget_style::CheckboxStyle {
+        egui::theme::DefaultStyle.style(&Self::args(a))
+    }
+}
+
+/// 0 to 1 for a hover that fades in and out. egui starts an id it has not seen
+/// at its target, so a first hover would pop in: start it at 0 instead.
+pub fn hover_fade(ctx: &egui::Context, id: egui::Id, hovered: bool) -> f32 {
+    let time = ctx.global_style().animation_time;
+    let seen = id.with("hover_seen");
+    if hovered && ctx.data(|d| d.get_temp::<bool>(seen)).is_none() {
+        ctx.data_mut(|d| d.insert_temp(seen, true));
+        ctx.animate_bool_with_time(id, false, time);
+    }
+    ctx.animate_bool_with_time(id, hovered, time)
+}
+
+/// Widgets that draw their own hover, so [`hover_veil`] leaves them alone this frame.
+pub fn own_hover(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::unique("own_hover")).push(id));
+}
+
+/// After the frame: a light veil over the clickable widget under the pointer
+/// (and the one it just left), faded in and out.
+pub fn hover_veil(ctx: &egui::Context) {
+    let (key, own) = (egui::Id::unique("hover_veil"), egui::Id::unique("own_hover"));
+    let skip: Vec<egui::Id> = ctx.data_mut(|d| d.remove_temp(own)).unwrap_or_default();
+    let hovered: Vec<egui::Response> = ctx
+        .viewport(|v| v.interact_widgets.hovered.iter().copied().collect::<Vec<_>>())
+        .into_iter()
+        .filter_map(|id| ctx.read_response(id))
+        // only plain click targets: text fields, sliders and drag handles have their own feedback
+        .filter(|r| r.sense == egui::Sense::click() && r.enabled() && !skip.contains(&r.id))
+        .collect();
+    let mut fading: Vec<(egui::Id, egui::Rect, egui::LayerId)> = ctx.data(|d| d.get_temp(key)).unwrap_or_default();
+    for r in &hovered {
+        match fading.iter_mut().find(|f| f.0 == r.id) {
+            Some(f) => *f = (r.id, r.interact_rect, r.layer_id),
+            None => fading.push((r.id, r.interact_rect, r.layer_id)),
+        }
+    }
+    let veil = if ctx.global_style().visuals.dark_mode { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(16) };
+    fading.retain(|&(id, rect, layer)| {
+        let t = hover_fade(ctx, id.with(key), hovered.iter().any(|r| r.id == id));
+        if t > 0.0 {
+            ctx.layer_painter(layer).rect_filled(rect, 6.0, veil.gamma_multiply(t));
+        }
+        t > 0.0
+    });
+    ctx.data_mut(|d| d.insert_temp(key, fading));
+}
+
 pub fn apply(ctx: &egui::Context, s: &Settings) {
+    ctx.replace_widget_theme::<egui::widget_style::ButtonStyle>(CalmHover);
+    ctx.replace_widget_theme::<egui::widget_style::CheckboxStyle>(CalmHover);
     for theme in [Theme::Light, Theme::Dark] {
         ctx.set_visuals_of(theme, visuals(theme == Theme::Dark));
         ctx.style_mut_of(theme, |st| {
@@ -511,12 +705,12 @@ pub fn window_button(ui: &mut egui::Ui, b: WinButton, maximized: bool) -> egui::
     // the menu bar blanks button fills in its local style; use the app's
     let style = ui.ctx().global_style();
     let v = &style.visuals;
+    own_hover(ui.ctx(), r.id);
+    let t = hover_fade(ui.ctx(), r.id, r.hovered());
     let bg = if r.is_pointer_button_down_on() {
         v.widgets.active.weak_bg_fill
-    } else if r.hovered() {
-        v.widgets.hovered.weak_bg_fill
     } else {
-        v.widgets.inactive.weak_bg_fill
+        v.widgets.inactive.weak_bg_fill.lerp_to_gamma(v.widgets.hovered.weak_bg_fill, t)
     };
     ui.painter().circle_filled(rect.center(), 12.0, bg);
     let fg = v.widgets.noninteractive.fg_stroke.color;
@@ -535,5 +729,16 @@ mod tests {
         assert_eq!(parse_buttons("appmenu:minimize,maximize,close"), (vec![], vec![Minimize, Maximize, Close]));
         assert_eq!(parse_buttons("close,minimize,maximize:appmenu"), (vec![Close, Minimize, Maximize], vec![]));
         assert_eq!(parse_buttons(":close"), (vec![], vec![Close]));
+    }
+
+    #[test]
+    fn scans_bundled_fonts() {
+        let fonts = scan_fonts(&[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts")]);
+        let names: Vec<&str> = fonts.iter().map(|f| f.family.as_str()).collect();
+        assert_eq!(names, ["Inter", "JetBrains Mono"]);
+        let (inter, mono) = (&fonts[0], &fonts[1]);
+        assert!(inter.regular.file.ends_with("Inter-Regular.ttf") && !inter.mono);
+        assert!(inter.semibold.as_ref().is_some_and(|f| f.file.ends_with("Inter-SemiBold.ttf")));
+        assert!(mono.mono && mono.semibold.is_none());
     }
 }

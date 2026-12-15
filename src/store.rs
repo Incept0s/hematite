@@ -164,6 +164,29 @@ pub struct Settings {
     pub sqlcl: String,
     /// Ask GitHub for a newer release every 12 hours.
     pub update_check: bool,
+    /// Interface font; None is the bundled Inter.
+    pub ui_font: Option<FontPick>,
+    /// Editor and grid font; None is the bundled JetBrains Mono.
+    pub mono_font: Option<FontPick>,
+    /// Main AI switch; off keeps `hematite mcp` from starting.
+    pub ai: bool,
+}
+
+/// One face in a font file (a .ttc holds several).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FontFace {
+    pub file: PathBuf,
+    pub index: u32,
+}
+
+/// An installed font family: its regular face, a semibold one for headings
+/// if the family has one, and whether all its glyphs are equally wide.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FontPick {
+    pub family: String,
+    pub regular: FontFace,
+    pub semibold: Option<FontFace>,
+    pub mono: bool,
 }
 
 impl Default for Settings {
@@ -179,6 +202,9 @@ impl Default for Settings {
             tns_admin: String::new(),
             sqlcl: String::new(),
             update_check: true,
+            ui_font: None,
+            mono_font: None,
+            ai: false,
         }
     }
 }
@@ -549,6 +575,44 @@ fn unzip(zip: &Path, dir: &Path) -> bool {
             .status()
             .is_ok_and(|s| s.success()),
     }
+}
+
+const SQLCL_URL: &str = "https://download.oracle.com/otn_software/java/sqldeveloper/sqlcl-latest.zip";
+
+/// SQLcl as [`download_sqlcl`] leaves it in the data dir.
+pub fn sqlcl_in_data_dir() -> PathBuf {
+    data_dir().join("sqlcl").join("bin").join(if cfg!(windows) { "sql.exe" } else { "sql" })
+}
+
+/// Download the latest SQLcl from oracle.com into the data dir; returns its launcher.
+pub fn download_sqlcl() -> Result<PathBuf, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let zip = dir.join("sqlcl.zip");
+    let st = command("curl")
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(&zip)
+        .arg(SQLCL_URL)
+        .status()
+        .map_err(|e| format!("curl is needed to download: {e}"))?;
+    if !st.success() {
+        return Err(format!("Download failed ({st}). URL: {SQLCL_URL}"));
+    }
+    // jars of an older version would stay on SQLcl's class path
+    let _ = std::fs::remove_dir_all(dir.join("sqlcl"));
+    let ok = unzip(&zip, &dir);
+    let _ = std::fs::remove_file(&zip);
+    if !ok {
+        return Err("Could not unpack the archive.".into());
+    }
+    let sql = sqlcl_in_data_dir();
+    // python's zipfile, the fallback unpacker, drops the executable bit
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sql, std::fs::Permissions::from_mode(0o755));
+    }
+    if sql.is_file() { Ok(sql) } else { Err("Archive unpacked but sqlcl/bin/sql was not found.".into()) }
 }
 
 /// Unpack a cloud wallet zip into the data dir; returns the wallet folder.

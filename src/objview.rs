@@ -347,6 +347,20 @@ impl ObjectView {
                     Ok(_) => ("Done.".into(), true),
                     Err(e) => (e.msg, false),
                 });
+                // every line USER_ERRORS lists ("12/5  PLS-00201: ...")
+                c.editor.error_lines = match &c.msg {
+                    Some((m, false)) if m.contains("LINE/COL") => {
+                        m.lines()
+                            .skip(3)
+                            .filter_map(|l| {
+                                let (pos, msg) = l.trim().split_once(char::is_whitespace)?;
+                                let line = pos.split('/').next()?.parse::<usize>().ok()?;
+                                Some((line.saturating_sub(1), msg.trim().to_string()))
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
                 self.infos.remove(&InfoTab::Errors);
                 st.live(&self.conn).tree.invalidate();
             }
@@ -624,7 +638,6 @@ impl ObjectView {
                     {
                         let byte = c.editor.text.split_inclusive('\n').take(l.saturating_sub(1)).map(str::len).sum();
                         c.editor.select_bytes(byte, byte);
-                        c.editor.error_line = Some(l.saturating_sub(1));
                         c.editor.focus();
                     }
                 }

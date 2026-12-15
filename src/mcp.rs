@@ -189,7 +189,13 @@ impl Server {
 
 /// Serve until stdin closes. Only protocol messages go to stdout.
 pub fn run() {
-    let mut server = Server { store: Store::load(), open: HashMap::new() };
+    let store = Store::load();
+    if !store.settings.ai {
+        // stderr ends up in the MCP client's log
+        eprintln!("hematite mcp: AI features are off. Turn them on in Hematite under Settings → AI.");
+        std::process::exit(1);
+    }
+    let mut server = Server { store, open: HashMap::new() };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
