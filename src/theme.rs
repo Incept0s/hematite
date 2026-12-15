@@ -609,8 +609,7 @@ pub fn line(ui: &egui::Ui) -> Color32 {
 
 /// A dialog: centred, 20 px padding, the large window radius.
 pub fn modal(id: impl std::hash::Hash + std::fmt::Debug, ctx: &egui::Context) -> egui::Modal {
-    let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(CornerRadius::same(12));
-    egui::Modal::new(egui::Id::unique(id)).frame(frame)
+    egui::Modal::new(egui::Id::unique(id)).frame(dialog_frame(ctx))
 }
 
 /// Tab bar and tab body styled from the same palette as the rest of the app.
@@ -701,7 +700,12 @@ pub fn window_button(ui: &mut egui::Ui, b: WinButton, maximized: bool) -> egui::
         WinButton::Maximize => (egui_phosphor::bold::CORNERS_OUT, "Maximize"),
         WinButton::Close => (egui_phosphor::bold::X, "Close"),
     };
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    let (_, r) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    round_button(ui, r, glyph, label)
+}
+
+/// A 24 px round icon button painted over `r`, with a hover that fades.
+fn round_button(ui: &egui::Ui, r: egui::Response, glyph: &str, label: &str) -> egui::Response {
     // the menu bar blanks button fills in its local style; use the app's
     let style = ui.ctx().global_style();
     let v = &style.visuals;
@@ -712,11 +716,68 @@ pub fn window_button(ui: &mut egui::Ui, b: WinButton, maximized: bool) -> egui::
     } else {
         v.widgets.inactive.weak_bg_fill.lerp_to_gamma(v.widgets.hovered.weak_bg_fill, t)
     };
-    ui.painter().circle_filled(rect.center(), 12.0, bg);
-    let fg = v.widgets.noninteractive.fg_stroke.color;
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(13.0), fg);
+    let fg = if r.enabled() { v.widgets.noninteractive.fg_stroke.color } else { v.weak_text_color() };
+    ui.painter().circle_filled(r.rect.center(), 12.0, bg);
+    ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(13.0), fg);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     r.on_hover_text(label)
+}
+
+/// The frame of every dialog and window.
+pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(CornerRadius::same(12))
+}
+
+/// The top of every dialog and window: the title on the left and a round close
+/// button in the frame's top-right corner. True when the close button was clicked.
+pub fn title_bar(ui: &mut egui::Ui, title: impl Into<egui::RichText>, closable: bool) -> bool {
+    let heading = ui.heading(title);
+    // last frame's size of the window gives the corner without widening an auto-sized one
+    let Some(area) = egui::AreaState::load(ui.ctx(), ui.layer_id().id).filter(|a| a.size.is_some()) else { return false };
+    let center = egui::pos2(area.rect().right() - 20.0 - 13.0, heading.rect.center().y);
+    let rect = egui::Rect::from_center_size(center, egui::vec2(26.0, 26.0));
+    let sense = if closable { egui::Sense::click() } else { egui::Sense::hover() };
+    let r = ui.interact(rect, ui.scope_id().with("title_bar_close"), sense);
+    let r = round_button(ui, r, egui_phosphor::bold::X, "Close");
+    closable && r.clicked()
+}
+
+/// One key drawn as a keycap: a raised rounded key with a darker lower edge.
+pub fn keycap(ui: &mut egui::Ui, key: &str) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let (face, edge, base, fg) = if dark {
+        (Color32::from_rgb(0x2E, 0x32, 0x39), Color32::from_rgb(0x4A, 0x4F, 0x57), Color32::from_rgb(0x0D, 0x0E, 0x11), Color32::from_rgb(0xE6, 0xE8, 0xEB))
+    } else {
+        (Color32::WHITE, Color32::from_rgb(0xBF, 0xC5, 0xCD), Color32::from_rgb(0xA3, 0xAA, 0xB4), Color32::from_rgb(0x0F, 0x17, 0x2A))
+    };
+    let galley = ui.painter().layout_no_wrap(key.to_string(), semibold(11.5), fg);
+    let size = egui::vec2((galley.size().x + 14.0).max(24.0), 24.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let cap = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(0.0, 3.0));
+    let p = ui.painter();
+    p.rect_filled(cap.translate(egui::vec2(0.0, 3.0)), 5.0, base);
+    p.rect(cap, 5.0, face, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    p.galley(cap.center() - galley.size() / 2.0, galley, fg);
+    r
+}
+
+/// Key combinations as keycaps: "Ctrl+Shift+Enter / F5" gives three keys, "or", one key.
+pub fn key_combo(ui: &mut egui::Ui, combo: &str) {
+    let muted = of(ui).muted;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, alt) in keys(combo).split(" / ").enumerate() {
+            if i > 0 {
+                ui.label(egui::RichText::new("or").color(muted));
+            }
+            for (j, k) in alt.split('+').enumerate() {
+                if j > 0 {
+                    ui.label(egui::RichText::new("+").color(muted));
+                }
+                keycap(ui, k);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

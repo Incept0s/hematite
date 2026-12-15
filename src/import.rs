@@ -307,7 +307,9 @@ impl ImportDlg {
         let running = self.run.is_some();
         theme::modal(("import", &self.conn), ctx).show(ctx, |ui| {
             ui.set_width(640.0);
-            ui.heading("Import data");
+            if theme::title_bar(ui, "Import data", !running) {
+                open = false;
+            }
             ui.label(RichText::new(format!("into schema {}", self.schema)).weak());
             ui.add_space(8.0);
             ui.add_enabled_ui(!running, |ui| {

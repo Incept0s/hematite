@@ -290,7 +290,9 @@ impl CopyDlg {
         let mut start = false;
         theme::modal(("copy", &self.obj.name), ctx).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading("Copy table");
+            if theme::title_bar(ui, "Copy table", !busy) {
+                open = false;
+            }
             ui.label(RichText::new(format!("{}.{} from {}", self.obj.schema, self.obj.name, st.conn_name(&self.src_conn))).weak());
             ui.add_space(8.0);
             ui.add_enabled_ui(!busy, |ui| {

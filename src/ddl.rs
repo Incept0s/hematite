@@ -237,7 +237,9 @@ impl DdlDlg {
         };
         theme::modal(("ddl", &self.conn), ctx).show(ctx, |ui| {
             ui.set_width(680.0);
-            ui.heading(title);
+            if theme::title_bar(ui, title, true) {
+                open = false;
+            }
             ui.label(RichText::new(format!("in schema {schema}")).weak());
             ui.add_space(8.0);
             let busy = self.run.is_some() || self.load.is_some();
