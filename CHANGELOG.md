@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-12-15)
 
 * Oracle connections send a keepalive probe every minute (`expire_time=1`),
   so firewalls and routers no longer drop them while idle. Before, a query on
