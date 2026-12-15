@@ -193,8 +193,6 @@ fn row(
     let selected = ui.data(|d| d.get_temp::<Id>(sel_key)) == Some(id);
     if selected {
         ui.painter().rect_filled(rect, 6.0, p.cell_sel);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
     if resp.has_focus() && !selected {
         ui.painter().rect_stroke(rect.shrink(0.5), 6.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);

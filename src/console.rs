@@ -19,7 +19,7 @@ pub fn find_sqlcl(setting: &str) -> Option<PathBuf> {
     let home = crate::store::home();
     let sql = if cfg!(windows) { "sql.exe" } else { "sql" };
     let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join(sql)).collect()).unwrap_or_default();
-    candidates.extend([home.join(".local/opt/sqlcl/bin").join(sql), home.join("sqlcl/bin").join(sql), PathBuf::from("/opt/sqlcl/bin/sql"), PathBuf::from("/opt/oracle/sqlcl/bin/sql")]);
+    candidates.extend([crate::store::sqlcl_in_data_dir(), home.join(".local/opt/sqlcl/bin").join(sql), home.join("sqlcl/bin").join(sql), PathBuf::from("/opt/sqlcl/bin/sql"), PathBuf::from("/opt/oracle/sqlcl/bin/sql")]);
     if cfg!(windows) {
         candidates.push(PathBuf::from("C:\\sqlcl\\bin\\sql.exe"));
     }
@@ -52,18 +52,19 @@ pub struct ConsoleView {
     input: String,
     history: Vec<String>,
     error: Option<String>,
+    download: Option<crate::db::Task<PathBuf>>,
 }
 
 impl ConsoleView {
     pub fn new(conn: String, st: &State) -> ConsoleView {
-        let mut c = ConsoleView { id: crate::app::next_id(), conn, child: None, stdin: None, out: Arc::default(), input: String::new(), history: Vec::new(), error: None };
+        let mut c = ConsoleView { id: crate::app::next_id(), conn, child: None, stdin: None, out: Arc::default(), input: String::new(), history: Vec::new(), error: None, download: None };
         c.start(st);
         c
     }
 
     fn start(&mut self, st: &State) {
         let Some(bin) = find_sqlcl(&st.store.settings.sqlcl) else {
-            self.error = Some("SQLcl was not found. Install it (oracle.com/sqlcl) and put `sql` on the PATH, or set its path in Settings.".into());
+            self.error = Some("SQLcl was not found. Download it here, or install it yourself (oracle.com/sqlcl) and put `sql` on the PATH or set its path in Settings.".into());
             return;
         };
         let Some(params) = st.params(&self.conn) else { return };
@@ -110,10 +111,36 @@ impl ConsoleView {
             self.stdin = None;
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        if let Some(r) = self.download.as_mut().and_then(|t| t.poll()) {
+            self.download = None;
+            match r {
+                Ok(_) => {
+                    self.error = None;
+                    self.start(st);
+                }
+                Err(e) => self.error = Some(format!("SQLcl download failed: {}", e.msg)),
+            }
+        }
         egui::Frame::new().inner_margin(egui::Margin::same(theme::CONTENT_PAD)).show(ui, |ui| {
             if let Some(e) = &self.error {
                 ui.colored_label(p.err, e);
-                if self.child.is_none() && ui.button("Start again").clicked() {
+                let missing = find_sqlcl(&st.store.settings.sqlcl).is_none();
+                if missing {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(self.download.is_none(), egui::Button::new("Download SQLcl")).clicked() {
+                            self.download = Some(crate::db::Task::spawn(ui.ctx(), || crate::store::download_sqlcl().map_err(crate::db::DbError::new)));
+                        }
+                        if self.download.is_some() {
+                            ui.spinner();
+                            ui.label("Downloading about 120 MB from oracle.com…");
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Oracle SQLcl is free to use under the").color(p.muted));
+                        ui.hyperlink_to("Oracle Free Use Terms and Conditions", "https://www.oracle.com/downloads/licenses/oracle-free-license.html");
+                        ui.label(RichText::new("and needs Java 11 or newer.").color(p.muted));
+                    });
+                } else if self.child.is_none() && ui.button("Start again").clicked() {
                     self.error = None;
                     self.start(st);
                 }

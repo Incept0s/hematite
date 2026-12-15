@@ -506,8 +506,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         let ctx = cc.egui_ctx.clone();
-        theme::install_fonts(&ctx);
         let store = Store::load();
+        theme::install_fonts(&ctx, &store.settings);
         theme::apply(&ctx, &store.settings);
         let mut tabs: Vec<Tab> = store::load_sheets()
             .into_iter()
@@ -1603,6 +1603,12 @@ impl App {
                 ui.label("Editor text size");
                 ui.add(egui::DragValue::new(&mut st.editor_font).range(9.0..=28.0).speed(0.25));
                 ui.end_row();
+                ui.label("Interface font");
+                theme::font_picker(ui, "ui_font", &mut st.ui_font, "Inter (built in)", false);
+                ui.end_row();
+                ui.label("Editor font");
+                theme::font_picker(ui, "mono_font", &mut st.mono_font, "JetBrains Mono (built in)", true);
+                ui.end_row();
                 ui.label("Show NULL as");
                 ui.add(crate::theme::line_edit(&mut st.null_text).desired_width(120.0));
                 ui.end_row();
@@ -1620,6 +1626,11 @@ impl App {
             ui.add_space(6.0);
             ui.separator();
             let p = theme::of(ui);
+            ui.label(RichText::new("AI").font(crate::theme::semibold(13.0)).strong());
+            theme::check(ui, &mut st.ai, "Allow AI features");
+            ui.label(RichText::new("When off, the MCP server (hematite mcp) does not start, so AI tools such as Claude Code cannot see your connections.").color(p.muted));
+            ui.add_space(6.0);
+            ui.separator();
             let up = &mut self.s.updater;
             ui.label(RichText::new("Updates").font(crate::theme::semibold(13.0)).strong());
             theme::check(ui, &mut st.update_check, "Check for a new version every 12 hours");
@@ -1650,6 +1661,10 @@ impl App {
             }
         });
         if self.s.store.settings != before {
+            let s = &self.s.store.settings;
+            if (&s.ui_font, &s.mono_font) != (&before.ui_font, &before.mono_font) {
+                theme::install_fonts(ctx, s);
+            }
             self.s.store.save_settings();
         }
         self.s.settings_open = open;
@@ -1930,6 +1945,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         self.updates(&ctx);
         self.toasts_ui(&ctx);
+        theme::hover_veil(&ctx);
         if self.last_save.elapsed() > Duration::from_secs(20) {
             self.save_sheets();
             self.last_save = Instant::now();

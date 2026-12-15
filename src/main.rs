@@ -19,6 +19,7 @@ mod mcp;
 mod notebook;
 mod objview;
 mod reports;
+mod snippets;
 mod sql;
 mod store;
 mod theme;

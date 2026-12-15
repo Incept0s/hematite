@@ -392,7 +392,7 @@ impl Worksheet {
             self.results.clear();
             self.active_result = 0;
         }
-        self.editor.error_line = None;
+        self.editor.error_lines.clear();
         if !self.script.is_empty() {
             self.script.push('\n');
         }
@@ -550,12 +550,15 @@ impl Worksheet {
                     let pos = item.start + off.min(item.sql.len());
                     let (l, c) = sql::line_col(&self.editor.text, pos);
                     self.script.push_str(&format!("Error at Command Line : {l} Column : {c}\n"));
-                    if self.editor.error_line.is_none() && self.editor.text.get(item.start..item.start + item.sql.len()) == Some(&item.sql) {
-                        self.editor.error_line = Some(l - 1);
-                        self.editor.select_bytes(pos, pos);
+                    if self.editor.text.get(item.start..item.start + item.sql.len()) == Some(&item.sql) {
+                        // the cursor goes to the first error only
+                        if self.editor.error_lines.is_empty() {
+                            self.editor.select_bytes(pos, pos);
+                        }
+                        self.editor.error_lines.push((l - 1, first_line(&e.msg)));
                     }
-                } else if self.editor.error_line.is_none() {
-                    self.editor.error_line = Some(line - 1);
+                } else {
+                    self.editor.error_lines.push((line - 1, first_line(&e.msg)));
                 }
                 self.script.push_str(&format!("Error report -\n{}\n\n", e.msg));
                 self.pane = Pane::Script;
@@ -990,6 +993,14 @@ impl Worksheet {
                     if item(ui, true, "Open file…", "Ctrl+O") {
                         st.actions.push(Action::OpenFile);
                     }
+                    ui.separator();
+                    let d = self.dialect(st);
+                    ui.menu_button("Snippets", |ui| {
+                        crate::snippets::menu(ui, d, |sql| {
+                            self.editor.insert_at_cursor(sql);
+                            self.editor.focus();
+                        })
+                    });
                 })
                 .response
                 .on_hover_text("More");
@@ -1395,5 +1406,14 @@ mod tests {
         assert!(out(ora.as_mut(), "desc demo.dept;").contains("DNAME"));
         let err = exec_step(ora.as_mut(), "DESCRIBE no_such_table", &[], 50, None).unwrap().outcome.err().unwrap();
         assert_eq!(err.msg, "ERROR: object no_such_table does not exist");
+    }
+}
+
+/// The first line of an error message, cut to fit beside a line of code.
+fn first_line(msg: &str) -> String {
+    let line = msg.lines().next().unwrap_or("").trim();
+    match line.char_indices().nth(120) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_string(),
     }
 }

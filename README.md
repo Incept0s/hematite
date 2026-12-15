@@ -242,6 +242,9 @@ server, so Claude Code, Claude Desktop, GitHub Copilot and other MCP clients can
 look at the connections saved in Hematite: list schemas and objects, describe
 tables, explain and run **read-only** queries.
 
+AI features are off after a fresh install. Turn them on under **Settings → AI**
+first; while they are off, `hematite mcp` does not start.
+
 ```bash
 claude mcp add hematite -- hematite mcp          # Claude Code
 ```
