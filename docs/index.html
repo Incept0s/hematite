@@ -1,0 +1,275 @@
+<!doctype html>
+<!--
+  Hematite website. Copyright (C) 2026 Incept0s, MIT License.
+  Icons: Lucide (https://lucide.dev), ISC License, Copyright (c) 2026 Lucide
+  Icons and Contributors.
+  Font: Bricolage Grotesque, Copyright 2022 The Bricolage Grotesque Project
+  Authors, SIL Open Font License 1.1 (fonts/OFL.txt). Served from this site,
+  so visitors' browsers contact no font service.
+  Screenshots show an invented sample schema, not real data.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hematite — SQL workbench for Oracle, PostgreSQL and MySQL</title>
+  <meta name="description" content="Worksheets, result grids, explain plans, a PL/SQL debugger, ER diagrams and schema compare for Oracle, PostgreSQL and MySQL. A native app for Windows, macOS and Linux, written in Rust.">
+  <meta property="og:title" content="Hematite">
+  <meta property="og:description" content="SQL workbench for Oracle, PostgreSQL and MySQL. Native, written in Rust, no Java needed.">
+  <meta property="og:image" content="https://incept0s.github.io/hematite/assets/social-preview.png">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/hematite.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></symbol>
+      <symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4M9 18c-4.51 2-5-2-7-2"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5"/></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4M21 2l-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/></symbol>
+    </defs>
+  </svg>
+
+  <header class="nav">
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="assets/hematite.svg" width="28" height="28" alt="">Hematite</a>
+      <nav class="links" aria-label="Sections">
+        <a href="#worksheets">Worksheets</a>
+        <a href="#schema">Schema</a>
+        <a href="#databases">Databases</a>
+        <a href="#ai">AI tools</a>
+        <a href="#install">Install</a>
+        <a class="gh" href="https://github.com/Incept0s/hematite" aria-label="Hematite on GitHub"><svg><use href="#i-github"/></svg></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="glow" aria-hidden="true"></div>
+      <div class="wrap hero-grid">
+        <div>
+          <p class="eyebrow">Windows · macOS · Linux</p>
+          <h1>Your databases,<br><span class="lit">one native window.</span></h1>
+          <p class="lede">Worksheets, result grids, explain plans, a PL/SQL debugger, ER diagrams and schema compare for Oracle, PostgreSQL and MySQL. Written in Rust, so there is no Java to install.</p>
+          <div class="actions">
+            <a class="btn primary" id="get" href="#install"><svg><use href="#i-download"/></svg><span>Download</span></a>
+            <a class="btn" href="https://github.com/Incept0s/hematite"><svg><use href="#i-github"/></svg>Source on GitHub</a>
+          </div>
+          <p class="note"><span class="ver">Latest release</span> · free and open source, MIT License</p>
+        </div>
+        <figure class="shot">
+          <img src="screenshots/chart.png" width="1360" height="860" alt="A worksheet with two queries; the result of the second is shown as a bar chart of exposure time per telescope">
+          <figcaption>Screenshots show an invented sample schema, an observatory log, not real data.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="why wrap">
+      <div class="lead-point">
+        <h2>Oracle, PostgreSQL and MySQL, side by side</h2>
+        <p>Keep several connections open at once, of any of the three kinds. Each one has a second session for browsing, so a long query never blocks the schema tree. Connections from SQL Developer import in one step, and a table copies with its rows to another connection, even to another kind of database.</p>
+      </div>
+      <ul class="points">
+        <li><svg><use href="#i-key"/></svg><div><h3>Passwords stay off the disk</h3><p>They live in the Keychain, the Windows Credential Manager or the desktop keyring.</p></div></li>
+        <li><svg><use href="#i-shield"/></svg><div><h3>No telemetry</h3><p>Besides your databases, Hematite only asks GitHub for new releases, which you can turn off.</p></div></li>
+        <li><svg><use href="#i-refresh"/></svg><div><h3>Updates in place</h3><p>It downloads the new release, checks it against <code>SHA256SUMS</code> and restarts.</p></div></li>
+      </ul>
+    </section>
+
+    <section id="worksheets" class="wrap section">
+      <h2>Worksheets and results</h2>
+      <p class="sub"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> runs the statement at the cursor. <kbd>F5</kbd> runs the whole script with SQL Developer's rules for <code>;</code>, <code>/</code> and PL/SQL blocks, MySQL's <code>DELIMITER</code>, and SQL*Plus commands such as <code>DESC</code> and <code>SET SERVEROUTPUT</code>.</p>
+      <ul class="feats">
+        <li><b>Completion</b> of tables, columns and aliases, plus formatting, find and replace, and prompts for bind variables (<code>:name</code>, <code>$1</code>, <code>?</code>).</li>
+        <li><b>Explain plan and autotrace:</b> the plan with actual rows and times, plus session statistics on Oracle.</li>
+        <li><b>Grids that keep fetching</b> as you scroll. Sort, filter, copy as TSV, INSERT or JSON, or show a result as a bar, line or pie chart.</li>
+        <li><b>Edit results in place</b> for single-table queries: change, add or delete rows, then save.</li>
+        <li><b>Export</b> to CSV, TSV, Excel, JSON, INSERT, Markdown or HTML. <b>Import</b> CSV, TSV, Excel or JSON into a new or an existing table.</li>
+        <li><b>Own session:</b> one click gives a worksheet its own connection and its own transaction.</li>
+        <li><b>DBMS_OUTPUT</b> and <code>RAISE NOTICE</code> in their own pane; Cancel stops the statement on the server.</li>
+      </ul>
+    </section>
+
+    <section id="schema" class="wrap section">
+      <div class="split flip">
+        <figure class="shot">
+          <img src="screenshots/diagram.png" width="1360" height="860" loading="lazy" alt="ER diagram of a schema: three tables with their columns and the foreign key lines between them">
+        </figure>
+        <div>
+          <h2>The whole schema in view</h2>
+          <p class="sub">A tree of tables, views, indexes, packages, triggers, types and more, which you can walk with the arrow keys. The object viewer shows data, columns, constraints, indexes, grants, dependencies and DDL.</p>
+          <ul>
+            <li><b>ER diagram</b> of a schema: drag, pan, zoom, export as SVG.</li>
+            <li><b>Schema compare</b> writes the script that makes the target match.</li>
+            <li><b>PL/SQL, PostgreSQL functions and MySQL routines</b> are editable and compile in place.</li>
+            <li><b>New and edit dialogs</b> for tables, views, indexes and sequences show the SQL before it runs.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="debug" class="band">
+      <div class="wrap split">
+        <div>
+          <h2>Debug PL/SQL where you wrote it</h2>
+          <p class="sub">Breakpoints on line numbers; continue, step over, into and out; watched variables and the call stack. utPLSQL runs the tests of a package or a whole schema and marks the failures.</p>
+          <p class="small">Oracle only. The debugger needs the <code>DEBUG CONNECT SESSION</code> privilege.</p>
+        </div>
+        <figure class="shot">
+          <img src="screenshots/debugger.png" width="1360" height="860" loading="lazy" alt="PL/SQL debugger stopped at a breakpoint, with two watched variables and the call stack">
+        </figure>
+      </div>
+    </section>
+
+    <section id="more" class="wrap section">
+      <h2>Reports, notebooks and the rest</h2>
+      <dl class="rest">
+        <dt>Reports</dt>
+        <dd>Sessions, locks, storage, users, roles, scheduler jobs, parameters and top SQL. Save your own queries as reports, shown as a table or a chart.</dd>
+        <dt>SQL notebooks</dt>
+        <dd>Markdown and SQL cells in one <code>.sqlnb</code> file, results kept with them.</dd>
+        <dt>Git</dt>
+        <dd>Status, diff, commit, pull and push for the folder of your worksheet files.</dd>
+        <dt>SQLcl console</dt>
+        <dd>For Oracle, when SQLcl is installed: Liquibase <code>lb</code>, <code>ddl</code> and the rest.</dd>
+      </dl>
+    </section>
+
+    <section id="databases" class="wrap section">
+      <h2>Three kinds of database</h2>
+      <table class="dbs">
+        <thead><tr><th scope="col">Database</th><th scope="col">Ways to connect</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Oracle</th><td>Service name or SID, TNS alias, EZConnect or a full descriptor, SYSDBA and SYSOPER, wallets (Autonomous Database cloud wallet zips included), OS or Kerberos login</td></tr>
+          <tr><th scope="row">PostgreSQL</th><td>Fields or a <code>postgresql://</code> URI; TLS with or without a certificate check</td></tr>
+          <tr><th scope="row">MySQL and MariaDB</th><td>Fields or a <code>mysql://</code> URL; TLS with or without a certificate check</td></tr>
+        </tbody>
+      </table>
+      <p class="small">Oracle needs Oracle Instant Client. If none is installed, the first Oracle connection offers to download Instant Client Basic Light from oracle.com into Hematite's data folder. PostgreSQL and MySQL need nothing extra.</p>
+    </section>
+
+    <section id="ai" class="wrap section ai">
+      <div class="split">
+        <div>
+          <h2>Let your AI tools read the schema</h2>
+          <p class="sub"><code>hematite mcp</code> is a Model Context Protocol server. Claude Code, Claude Desktop, GitHub Copilot and other MCP clients can list schemas and objects, describe tables, and explain and run read-only queries on the connections saved in Hematite.</p>
+          <p class="small">It offers only connections whose password is in the keyring. Queries run in a read-only transaction that is rolled back, so even a function with side effects cannot change data.</p>
+        </div>
+        <div>
+          <p class="label">Claude Code</p>
+          <pre><span class="c">$ </span>claude mcp add hematite -- hematite mcp</pre>
+          <p class="label">Claude Desktop or VS Code</p>
+          <pre>{ "mcpServers": { "hematite": {
+    "command": "/path/to/hematite", "args": ["mcp"] } } }</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="wrap section">
+      <h2>Install</h2>
+      <div class="tabs" role="tablist" aria-label="System">
+        <button role="tab" aria-selected="true" aria-controls="t-win" id="b-win">Windows</button>
+        <button role="tab" aria-selected="false" aria-controls="t-mac" id="b-mac">macOS</button>
+        <button role="tab" aria-selected="false" aria-controls="t-rpm" id="b-rpm">Fedora</button>
+        <button role="tab" aria-selected="false" aria-controls="t-deb" id="b-deb">Debian / Ubuntu</button>
+        <button role="tab" aria-selected="false" aria-controls="t-arch" id="b-arch">Arch</button>
+        <button role="tab" aria-selected="false" aria-controls="t-app" id="b-app">AppImage</button>
+        <button role="tab" aria-selected="false" aria-controls="t-tar" id="b-tar">Other Linux</button>
+      </div>
+      <div class="panel" id="t-win" role="tabpanel" aria-labelledby="b-win">
+        <p>Windows 10 and 11, x64. Open the installer: it installs for your user only, without admin rights, and adds Hematite to the Start menu. The installer is not signed, so SmartScreen may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>.</p>
+        <a class="btn primary" data-asset="-windows-x64.msi" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download MSI</a>
+      </div>
+      <div class="panel" id="t-mac" role="tabpanel" aria-labelledby="b-mac" hidden>
+        <p>Macs with Apple Silicon. Open the disk image and drag Hematite to Applications. The app is not notarized by Apple, so macOS blocks the first start: open <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b>, or run:</p>
+        <pre><span class="c">$ </span>xattr -dr com.apple.quarantine /Applications/Hematite.app</pre>
+        <a class="btn primary" data-asset="-macos-arm64.dmg" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download DMG</a>
+      </div>
+      <div class="panel" id="t-rpm" role="tabpanel" aria-labelledby="b-rpm" hidden>
+        <p>Fedora 40 or newer.</p>
+        <pre><span class="c">$ </span>sudo dnf install ./hematite-*.x86_64.rpm</pre>
+        <a class="btn primary" data-asset=".x86_64.rpm" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download RPM</a>
+      </div>
+      <div class="panel" id="t-deb" role="tabpanel" aria-labelledby="b-deb" hidden>
+        <p>Ubuntu 24.04 or newer, Debian 13 or newer.</p>
+        <pre><span class="c">$ </span>sudo apt install ./hematite_*_amd64.deb</pre>
+        <a class="btn primary" data-asset="_amd64.deb" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download DEB</a>
+      </div>
+      <div class="panel" id="t-arch" role="tabpanel" aria-labelledby="b-arch" hidden>
+        <p>Arch Linux, Manjaro, EndeavourOS.</p>
+        <pre><span class="c">$ </span>sudo pacman -U ./hematite-*-x86_64.pkg.tar.zst</pre>
+        <a class="btn primary" data-asset="-x86_64.pkg.tar.zst" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download package</a>
+      </div>
+      <div class="panel" id="t-app" role="tabpanel" aria-labelledby="b-app" hidden>
+        <p>Any Linux on x86_64 with glibc 2.39 or newer.</p>
+        <pre><span class="c">$ </span>chmod +x Hematite-*.AppImage
+<span class="c">$ </span>./Hematite-*.AppImage</pre>
+        <a class="btn primary" data-asset="-x86_64.AppImage" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download AppImage</a>
+      </div>
+      <div class="panel" id="t-tar" role="tabpanel" aria-labelledby="b-tar" hidden>
+        <p>Any other Linux on x86_64. Installs for your user only, without root: <code>~/.local/bin/hematite</code>, the icons and a launcher.</p>
+        <pre><span class="c">$ </span>tar xzf hematite-*-linux-x86_64.tar.gz
+<span class="c">$ </span>cd hematite-*-linux-x86_64
+<span class="c">$ </span>./install.sh</pre>
+        <a class="btn primary" data-asset="-linux-x86_64.tar.gz" href="https://github.com/Incept0s/hematite/releases/latest"><svg><use href="#i-download"/></svg>Download tarball</a>
+      </div>
+      <p class="small">Every file is also on the <a href="https://github.com/Incept0s/hematite/releases/latest">latest release</a> page, with <code>SHA256SUMS</code>. To build from source, see the <a href="https://github.com/Incept0s/hematite#install">README</a>.</p>
+    </section>
+  </main>
+
+  <footer class="wrap foot">
+    <span><img src="assets/hematite.svg" width="18" height="18" alt="">Hematite · MIT License</span>
+    <span class="legal">An independent project, not affiliated with Oracle, the PostgreSQL Global Development Group or MySQL; their names are their owners' trademarks. <a href="https://github.com/Incept0s/hematite/blob/main/THIRD-PARTY-NOTICES.txt">Third-party licenses</a> · <a href="https://github.com/Incept0s/hematite#readme">Documentation</a></span>
+  </footer>
+
+  <script>
+    // Install tabs: click or arrow keys.
+    const tabs = [...document.querySelectorAll('#install [role=tab]')];
+    const pick = (t) => {
+      tabs.forEach((b) => { b.setAttribute('aria-selected', b === t); b.tabIndex = b === t ? 0 : -1; });
+      document.querySelectorAll('#install .panel').forEach((p) => { p.hidden = p.id !== t.getAttribute('aria-controls'); });
+    };
+    tabs.forEach((b, i) => {
+      b.tabIndex = i ? -1 : 0;
+      b.addEventListener('click', () => pick(b));
+      b.addEventListener('keydown', (e) => {
+        const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+        if (!d) return;
+        e.preventDefault();
+        const n = tabs[(i + d + tabs.length) % tabs.length];
+        pick(n);
+        n.focus();
+      });
+    });
+
+    // Start on the visitor's system; the hero button downloads its file directly.
+    const ua = navigator.userAgent;
+    const os = /Windows/.test(ua) ? 'win' : /Macintosh/.test(ua) ? 'mac' : /Linux/.test(ua) && !/Android/.test(ua) ? 'rpm' : '';
+    const get = document.getElementById('get');
+    if (os) pick(document.getElementById('b-' + os));
+    if (os === 'win' || os === 'mac') {
+      get.dataset.asset = os === 'win' ? '-windows-x64.msi' : '-macos-arm64.dmg';
+      get.querySelector('span').textContent = os === 'win' ? 'Download for Windows' : 'Download for macOS';
+    }
+
+    // Download buttons: straight to the newest release's file; without the
+    // API they keep pointing at the release page (or at #install).
+    fetch('https://api.github.com/repos/Incept0s/hematite/releases/latest')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rel) => {
+        if (!rel) return;
+        document.querySelectorAll('.ver').forEach((v) => { v.textContent = rel.tag_name; });
+        document.querySelectorAll('[data-asset]').forEach((btn) => {
+          const a = rel.assets.find((x) => x.name.endsWith(btn.dataset.asset));
+          if (a) btn.href = a.browser_download_url;
+        });
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>
