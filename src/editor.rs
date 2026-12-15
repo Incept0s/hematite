@@ -542,10 +542,12 @@ impl Editor {
                     // red, not the orange accent: that is the selection colour
                     let tint = p.err.gamma_multiply(0.16);
                     let split = clip.left() + gutter - 8.0;
-                    let r = egui::Rect::from_min_max(egui::pos2(split, y), egui::pos2(clip.right(), y + row_h));
+                    // the row's full height (line spacing included), not the font's
+                    let bottom = gpos.y + row.rect().max.y;
+                    let r = egui::Rect::from_min_max(egui::pos2(split, y), egui::pos2(clip.right(), bottom));
                     tints.push(egui::Shape::rect_filled(r, 0.0, tint));
                     // the gutter part goes over the gutter's own fill, under the icon
-                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(split, y + row_h)), 0.0, tint);
+                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(split, bottom)), 0.0, tint);
                     // the message after the line's last row, like VS Code's Error Lens
                     if row.ends_with_newline || std::ptr::eq(row, te.galley.rows.last().unwrap()) {
                         let at = egui::pos2(gpos.x + row.rect().max.x + 3.0 * char_w, gpos.y + row.rect().center().y);
