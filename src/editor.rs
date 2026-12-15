@@ -25,6 +25,14 @@ pub struct CompItem {
     pub kind: CompKind,
 }
 
+/// AI ghost text: `text` would go in at byte `at` while the buffer is `len` bytes long.
+#[derive(Clone)]
+pub struct Ghost {
+    pub at: usize,
+    pub len: usize,
+    pub text: String,
+}
+
 pub struct Completion {
     pub items: Vec<CompItem>,
     pub sel: usize,
@@ -57,6 +65,7 @@ pub struct Editor {
     pub error_lines: Vec<(usize, String)>,
     pub find: Option<Find>,
     pub completion: Option<Completion>,
+    pub ghost: Option<Ghost>,
     set_sel: Option<(usize, usize)>,
     scroll_to: Option<usize>,
     /// Focus on the next frame: a widget clicked this frame takes focus after us.
@@ -133,7 +142,7 @@ fn line_end(s: &str, byte: usize) -> usize {
 
 impl Editor {
     pub fn new(id: Id, text: String) -> Editor {
-        Editor { id, text, sel: (0, 0), error_lines: Vec::new(), find: None, completion: None, set_sel: None, scroll_to: None, want_focus: false }
+        Editor { id, text, sel: (0, 0), error_lines: Vec::new(), find: None, completion: None, ghost: None, set_sel: None, scroll_to: None, want_focus: false }
     }
 
     pub fn cursor_byte(&self) -> usize {
@@ -454,6 +463,14 @@ impl Editor {
                 self.cycle_case();
                 edited = true;
             }
+            // ghost text: Tab takes it, Esc drops it
+            if self.ghost.is_some() && self.selection_bytes().is_none() && consume(Modifiers::NONE, Key::Tab) {
+                let g = self.ghost.take().unwrap();
+                self.insert_at_cursor(&g.text);
+                edited = true;
+            } else if self.ghost.is_some() && consume(Modifiers::NONE, Key::Escape) {
+                self.ghost = None;
+            }
             if consume(Modifiers::SHIFT, Key::Tab) {
                 self.indent(true);
                 edited = true;
@@ -580,6 +597,7 @@ impl Editor {
             }
             te
         });
+        let view = scroll.inner_rect;
         let te = scroll.inner;
         let mut inserted = false;
         te.response.context_menu(|ui| {
@@ -600,6 +618,27 @@ impl Editor {
         }
         let changed = te.response.changed();
         out.changed = changed || edited || inserted;
+        // ghost text shrinks while the typing matches it and goes on anything else
+        let c = self.cursor_byte();
+        if let Some(g) = self.ghost.as_mut() {
+            let typed = (c >= g.at).then(|| self.text.get(g.at..c)).flatten().filter(|t| self.text.len() == g.len + t.len());
+            match typed {
+                Some(t) if g.text.starts_with(t) && !(t.is_empty() && out.changed) => {
+                    g.text.drain(..t.len());
+                    g.at = c;
+                    g.len = self.text.len();
+                }
+                _ => g.text.clear(),
+            }
+        }
+        if self.completion.is_some() || self.ghost.as_ref().is_some_and(|g| g.text.is_empty()) {
+            self.ghost = None;
+        }
+        if let Some(g) = self.ghost.as_ref().filter(|_| focused) {
+            let ci = self.text[..g.at].chars().count();
+            let r = te.galley.pos_from_cursor(CCursor::new(ci)).translate(te.galley_pos.to_vec2());
+            ui.painter_at(view).text(r.left_center(), egui::Align2::LEFT_CENTER, &g.text, font.clone(), p.muted);
+        }
         if out.changed {
             self.error_lines.clear();
         }

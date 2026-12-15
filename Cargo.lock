@@ -1905,6 +1905,7 @@ dependencies = [
  "egui_extras",
  "egui_plot",
  "keyring",
+ "libc",
  "mysql",
  "oracle",
  "postgres",

@@ -101,6 +101,12 @@ pub struct Worksheet {
     save_task: Option<Task<Option<PathBuf>>>,
     tx_task: Option<(bool, Task<()>)>,
     results_h: f32,
+    /// AI ghost text: the request in flight (cursor, length, task), the last place asked,
+    /// the last edit, and whether the model failed in this sheet.
+    ghost_task: Option<(usize, usize, Task<String>)>,
+    ghost_asked: Option<(usize, usize)>,
+    last_edit: Option<Instant>,
+    ghost_failed: bool,
 }
 
 static SHEET_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -290,6 +296,29 @@ fn resolve_alias(stmt: &str, alias: &str, d: Dialect) -> Option<String> {
 }
 
 /// Tables named after FROM, JOIN, UPDATE and INTO.
+/// A name as the dictionary stores it: without quotes, otherwise folded the dialect's way.
+fn fold_name(d: Dialect, n: &str) -> String {
+    match d {
+        _ if n.starts_with('"') => n.trim_matches('"').to_string(),
+        Dialect::Oracle => n.to_uppercase(),
+        Dialect::Postgres => n.to_lowercase(),
+        Dialect::MySql => n.trim_matches('`').to_string(),
+    }
+}
+
+/// (schema, name) of a name that may be qualified, `schema` when it is not.
+fn split_name(d: Dialect, schema: &str, name: &str) -> (String, String) {
+    match name.split_once('.') {
+        Some((s, t)) => (fold_name(d, s), fold_name(d, t)),
+        None => (schema.to_string(), fold_name(d, name)),
+    }
+}
+
+/// The largest char boundary at or below `i`.
+fn floor_boundary(s: &str, i: usize) -> usize {
+    (0..=i.min(s.len())).rev().find(|&j| s.is_char_boundary(j)).unwrap_or(0)
+}
+
 fn statement_tables(stmt: &str, d: Dialect) -> Vec<String> {
     let toks: Vec<_> = sql::tokenize(stmt, d).into_iter().filter(|t| !matches!(t.kind, Tok::Space | Tok::Comment)).collect();
     let mut out = Vec::new();
@@ -343,6 +372,10 @@ impl Worksheet {
             save_task: None,
             tx_task: None,
             results_h: 300.0,
+            ghost_task: None,
+            ghost_asked: None,
+            last_edit: None,
+            ghost_failed: false,
         }
     }
 
@@ -618,6 +651,89 @@ impl Worksheet {
         self.editor.replace_bytes(a, b, &out, a, a + out.len());
     }
 
+    /// AI ghost text: once typing pauses at the end of a line, ask the local model
+    /// for the rest of it; show the answer only if nothing moved meanwhile.
+    fn ghost_tick(&mut self, st: &mut State, changed: bool, ctx: &egui::Context) {
+        let s = &st.store.settings;
+        if !(s.ai && s.ai_complete) || !crate::ghost::installed() {
+            self.editor.ghost = None;
+            return;
+        }
+        if changed {
+            self.last_edit = Some(Instant::now());
+        }
+        let (at, len) = (self.editor.cursor_byte(), self.editor.text.len());
+        if let Some((a, l, task)) = self.ghost_task.as_mut()
+            && let Some(r) = task.poll()
+        {
+            let (a, l) = (*a, *l);
+            self.ghost_task = None;
+            match r {
+                Ok(text) if !text.is_empty() && (a, l) == (at, len) && self.editor.completion.is_none() => {
+                    self.editor.ghost = Some(crate::editor::Ghost { at, len, text })
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.ghost_failed = true;
+                    st.toast(format!("Ghost text is off for this worksheet: {}", e.msg), ToastKind::Error);
+                }
+            }
+        }
+        // only after typing, and once per place
+        let Some(last) = self.last_edit else { return };
+        let focused = ctx.memory(|m| m.has_focus(self.editor.id));
+        if self.ghost_failed
+            || self.ghost_task.is_some()
+            || self.editor.ghost.is_some()
+            || self.editor.completion.is_some()
+            || !focused
+            || self.editor.selection_bytes().is_some()
+            || self.ghost_asked == Some((at, len))
+        {
+            return;
+        }
+        let pause = std::time::Duration::from_millis(300);
+        if last.elapsed() < pause {
+            ctx.request_repaint_after(pause - last.elapsed());
+            return;
+        }
+        let text = &self.editor.text;
+        let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        // at the end of a line that has something on it
+        if !text[at..line_end].trim().is_empty() || text[line_start..at].trim().is_empty() {
+            return;
+        }
+        let prefix = text[floor_boundary(text, at.saturating_sub(3000))..at].to_string();
+        let suffix = text[at..floor_boundary(text, line_end + 1000)].to_string();
+        let d = self.dialect(st);
+        let schema = self.ghost_schema(st, d);
+        self.ghost_asked = Some((at, len));
+        self.ghost_task = Some((at, len, Task::spawn(ctx, move || crate::ghost::suggest(prefix, suffix, schema))));
+    }
+
+    /// The schema for the model: the statement's tables with their columns, then the other names.
+    fn ghost_schema(&self, st: &mut State, d: Dialect) -> String {
+        let Some(conn) = self.conn.clone().filter(|c| st.main(c).is_some()) else { return String::new() };
+        let schema = st.main(&conn).map(|s| s.schema.clone()).unwrap_or_default();
+        let stmt = self.target(d, false).first().map(|s| s.text(&self.editor.text).to_string()).unwrap_or_default();
+        let mut out = format!("-- {d:?} database, schema {schema}\n");
+        for t in statement_tables(&stmt, d) {
+            let (s, name) = split_name(d, &schema, &t);
+            // loads the columns in the background when they are not known yet
+            if let Some(cols) = st.table_columns(&conn, &s, &name) {
+                let cols: Vec<String> = cols.iter().map(|(c, ty)| format!("{c} {ty}")).collect();
+                out.push_str(&format!("CREATE TABLE {name} ({});\n", cols.join(", ")));
+            }
+        }
+        if let Some(names) = st.completion_names(&conn) {
+            // shortcut: the first 400 names only; every name makes each suggestion slower
+            let names: Vec<&str> = names.iter().take(400).map(String::as_str).collect();
+            out.push_str(&format!("-- Other tables and views: {}\n", names.join(", ")));
+        }
+        out
+    }
+
     fn complete(&mut self, st: &mut State, req: CompRequest) {
         let d = self.dialect(st);
         let pre = req.prefix.to_uppercase();
@@ -625,18 +741,9 @@ impl Worksheet {
         let mut items: Vec<CompItem> = Vec::new();
         let conn = self.conn.clone().filter(|c| st.main(c).is_some());
         let stmt = self.target(d, false).first().map(|s| s.text(&self.editor.text).to_string()).unwrap_or_default();
-        let fold = |n: &str| match d {
-            _ if n.starts_with('"') => n.trim_matches('"').to_string(),
-            Dialect::Oracle => n.to_uppercase(),
-            Dialect::Postgres => n.to_lowercase(),
-            Dialect::MySql => n.trim_matches('`').to_string(),
-        };
         if let Some(conn) = &conn {
             let schema = st.main(conn).map(|s| s.schema.clone()).unwrap_or_default();
-            let split = |name: &str| match name.split_once('.') {
-                Some((s, t)) => (fold(s), fold(t)),
-                None => (schema.clone(), fold(name)),
-            };
+            let split = |name: &str| split_name(d, &schema, name);
             if let Some(q) = &req.qualifier {
                 let table = resolve_alias(&stmt, q, d).unwrap_or_else(|| q.clone());
                 let (s, t) = split(&table);
@@ -1267,6 +1374,7 @@ impl Worksheet {
         ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
             let font = st.store.settings.editor_font;
             let out = self.editor.show(ui, d, font);
+            self.ghost_tick(st, out.changed, ui.ctx());
             if let Some(req) = out.complete {
                 self.complete(st, req);
             } else if self.editor.completion.as_ref().is_some_and(|c| c.items.iter().any(|i| i.kind == CompKind::Loading)) {
