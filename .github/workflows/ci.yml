@@ -38,6 +38,11 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # the crate licenses in THIRD-PARTY-NOTICES.txt must match Cargo.lock
+      - run: |
+          cargo install cargo-about@0.9.3 --locked --features cli
+          scripts/notices.sh
+          git diff --exit-code THIRD-PARTY-NOTICES.txt
       - run: |
           cargo build --release --locked
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

@@ -291,6 +291,13 @@ impl Db for Ora {
         Ok(self.conn.commit()?)
     }
 
+    fn ping(&mut self, timeout: std::time::Duration) -> R<()> {
+        self.conn.set_call_timeout(Some(timeout))?;
+        let r = self.conn.ping();
+        let _ = self.conn.set_call_timeout(None);
+        Ok(r?)
+    }
+
     fn rollback(&mut self) -> R<()> {
         Ok(self.conn.rollback()?)
     }

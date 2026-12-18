@@ -383,6 +383,27 @@ impl Db for My {
         Ok(self.conn()?.query_drop("COMMIT")?)
     }
 
+    fn ping(&mut self, timeout: Duration) -> R<()> {
+        // an open result still holds the connection and may be paged on; leave it be
+        if self.cursor.is_some() {
+            return Ok(());
+        }
+        let Some(mut conn) = self.conn.take() else { return Ok(()) };
+        // COM_PING has no timeout of its own: wait for it on another thread
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = conn.ping();
+            let _ = tx.send((conn, r));
+        });
+        match rx.recv_timeout(timeout) {
+            Ok((conn, r)) => {
+                self.conn = Some(conn);
+                Ok(r?)
+            }
+            Err(_) => Err(DbError::new("Lost connection to MySQL server: no answer to a ping")),
+        }
+    }
+
     fn rollback(&mut self) -> R<()> {
         Ok(self.conn()?.query_drop("ROLLBACK")?)
     }

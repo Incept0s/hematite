@@ -146,10 +146,18 @@ Connections from SQL Developer import in one step (File → Import from SQL
 Developer). Several connections stay open side by side, and each has a second
 session for browsing, so a long query never blocks the schema tree.
 
+After two minutes without work, for example when the computer was asleep,
+Hematite first checks that the connection still answers. If it does not answer
+within a few seconds, it is closed instead of hanging for about 15 minutes,
+and the next run connects again.
+
 ### Worksheets
 
 - Syntax colouring, completion of tables, columns and aliases, formatting,
   find and replace, comment toggle, bind variable prompts (`:name`, `$1`, `?`).
+- Type `GROUP BY` and the select items without an aggregate appear after it in
+  grey, aliases dropped; <kbd>Tab</kbd> accepts them, <kbd>Esc</kbd> drops
+  them. This needs no AI and no download.
 - <kbd>Ctrl</kbd>+<kbd>Enter</kbd> runs the statement at the cursor;
   <kbd>F5</kbd> runs the script with SQL Developer's statement rules
   (`;`, `/`, blank lines, PL/SQL blocks, MySQL `DELIMITER`) and SQL*Plus
@@ -394,8 +402,9 @@ Copyright © 2026 Incept0s. Licensed under the [MIT License](LICENSE).
 Hematite ships the [Inter](https://rsms.me/inter/) and
 [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts under the SIL Open
 Font License 1.1 and [Phosphor](https://phosphoricons.com) icons under the MIT
-License, plus the fallback fonts that egui bundles. Their full license texts are
-in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), in every package, and in
-**Hematite → About Hematite → Third-party licenses**.
+License, plus the fallback fonts that egui bundles, and the Rust crates it is
+built from (MIT, Apache 2.0, BSD, ISC and other permissive licenses). Their full
+license texts are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), in
+every package, and in **Hematite → About Hematite → Third-party licenses**.
 Oracle, PostgreSQL and MySQL are trademarks of their owners; Hematite is not
 affiliated with them.
