@@ -29,6 +29,11 @@ On Windows, `cargo build --release` gives `target\release\hematite.exe`;
 `cargo generate-rpm`, `cargo deb --no-build`, `scripts/appimage.sh` and
 `makepkg` in `packaging/arch` (on Arch) after a release build.
 
+After adding or updating a dependency, run `scripts/notices.sh` (needs
+`cargo install cargo-about --locked --features cli`): it rewrites the crate
+licenses at the end of THIRD-PARTY-NOTICES.txt, and CI fails while they do not
+match Cargo.lock.
+
 ## Test databases
 
 The live tests (`#[ignore]`) run against three local containers. Start them

@@ -742,6 +742,19 @@ pub fn title_bar(ui: &mut egui::Ui, title: impl Into<egui::RichText>, closable: 
     closable && r.clicked()
 }
 
+/// A square-ish link tile: an icon over a short label, the widget's hover look behind both.
+pub fn tile(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+    let w = ui.style().interact(&r);
+    let p = ui.painter();
+    p.rect(rect, 10.0, w.weak_bg_fill, w.bg_stroke, egui::StrokeKind::Inside);
+    let accent = of(ui).accent;
+    p.text(rect.center_top() + egui::vec2(0.0, 20.0), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(20.0), accent);
+    p.text(rect.center_bottom() - egui::vec2(0.0, 15.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.0), w.text_color());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, label));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// One key drawn as a keycap: a raised rounded key with a darker lower edge.
 pub fn keycap(ui: &mut egui::Ui, key: &str) -> egui::Response {
     let dark = ui.visuals().dark_mode;

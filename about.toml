@@ -1,0 +1,19 @@
+# scripts/notices.sh: the Rust crate licenses at the end of THIRD-PARTY-NOTICES.txt
+# every platform a package is built for, so each one's crates are listed
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# all permissive; where a crate offers a choice, the first one listed here is taken
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Pixar",
+]

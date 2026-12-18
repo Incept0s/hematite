@@ -316,6 +316,10 @@ impl Db for Pg {
         Ok(Table { cols, rows })
     }
 
+    fn ping(&mut self, timeout: std::time::Duration) -> R<()> {
+        Ok(self.client.is_valid(timeout)?)
+    }
+
     fn commit(&mut self) -> R<()> {
         self.close_cursor();
         self.client.batch_execute("COMMIT")?;

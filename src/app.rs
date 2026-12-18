@@ -126,6 +126,9 @@ pub struct State {
     settings_open: bool,
     shortcuts_open: bool,
     about_open: bool,
+    /// About: the logo once loaded, and whether the crate licenses are shown instead of the fonts'.
+    about_logo: Option<egui::TextureHandle>,
+    about_crates: bool,
     ic_setup: Option<Option<Task<PathBuf>>>,
     /// Download of llama.cpp and the ghost text model, and its last error.
     ghost_setup: Option<Task<()>>,
@@ -544,6 +547,8 @@ impl App {
             settings_open: false,
             shortcuts_open: false,
             about_open: false,
+            about_logo: None,
+            about_crates: false,
             ic_setup: None,
             ghost_setup: None,
             ghost_error: String::new(),
@@ -1819,35 +1824,101 @@ impl App {
         if !self.s.about_open {
             return;
         }
+        if self.s.about_logo.is_none() {
+            self.s.about_logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/hematite-128.png")).ok().map(|i| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
+                ctx.load_texture("about-logo", img, egui::TextureOptions::LINEAR)
+            });
+        }
+        let logo = self.s.about_logo.clone();
+        let crates = &mut self.s.about_crates;
         let mut open = true;
-        egui::Window::new("About").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).resizable(false).collapsible(false).show(ctx, |ui| {
-            if theme::title_bar(ui, format!("Hematite {}", env!("CARGO_PKG_VERSION")), true) {
+        egui::Window::new("About").collapsible(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).title_bar(false).frame(theme::dialog_frame(ctx)).resizable(false).show(ctx, |ui| {
+            ui.set_width(460.0);
+            if theme::title_bar(ui, "", true) {
                 open = false;
             }
-            ui.add_space(6.0);
-            let p = theme::of(ui);
-            // ~ for the home folder, as people write it
-            let short = |path: PathBuf| match path.strip_prefix(store::home()) {
-                Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
-                Err(_) => path.display().to_string(),
-            };
-            ui.label("SQL workbench for Oracle, PostgreSQL and MySQL, written in Rust with egui.");
-            ui.hyperlink_to("github.com/Incept0s/hematite", "https://github.com/Incept0s/hematite");
-            ui.add_space(8.0);
-            egui::Grid::new("about_paths").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                for (what, path) in [("Settings", store::config_dir()), ("Data", store::data_dir())] {
-                    ui.label(RichText::new(what).color(p.muted));
-                    ui.add(egui::Label::new(RichText::new(short(path)).monospace()).extend());
-                    ui.end_row();
-                }
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new("Fonts: Inter and JetBrains Mono (SIL Open Font License 1.1). Icons: Phosphor (MIT).").small().weak());
-            // the font licenses ask for their text to ship with every copy; this is that copy
-            egui::CollapsingHeader::new("Third-party licenses").show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(include_str!("../THIRD-PARTY-NOTICES.txt")).small()).wrap());
+            // the whole page scrolls when the window is small (720 × 480 at least)
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 120.0).max(160.0)).auto_shrink([false, true]).show(ui, |ui| {
+                let p = theme::of(ui);
+                const REPO: &str = "https://github.com/Incept0s/hematite";
+                ui.vertical_centered(|ui| {
+                    if let Some(t) = &logo {
+                        ui.add(egui::Image::new((t.id(), egui::vec2(76.0, 76.0))));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Hematite").font(theme::semibold(28.0)));
+                    ui.add_space(2.0);
+                    // the version as a pill, only as wide as its text
+                    let g = ui.painter().layout_no_wrap(format!("Version {}", env!("CARGO_PKG_VERSION")), theme::semibold(12.0), p.accent);
+                    let (rect, _) = ui.allocate_exact_size(g.size() + egui::vec2(20.0, 6.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, rect.height() / 2.0, p.accent.gamma_multiply(0.16));
+                    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.accent);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("SQL workbench for Oracle, PostgreSQL and MySQL").color(p.muted));
                 });
+                ui.add_space(16.0);
+                let links = [
+                    (egui_phosphor::bold::GITHUB_LOGO, "Source", REPO.to_string()),
+                    (egui_phosphor::bold::GLOBE, "Website", "https://incept0s.github.io/hematite/".into()),
+                    (egui_phosphor::bold::NEWSPAPER, "What's new", format!("{REPO}/blob/main/CHANGELOG.md")),
+                    (egui_phosphor::bold::BUG, "Report a bug", format!("{REPO}/issues/new")),
+                ];
+                ui.columns(links.len(), |cols| {
+                    for (ui, (icon, label, url)) in cols.iter_mut().zip(links) {
+                        if theme::tile(ui, icon, label).on_hover_text(&url).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                // ~ for the home folder, as people write it
+                let short = |path: &std::path::Path| match path.strip_prefix(store::home()) {
+                    Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+                    Err(_) => path.display().to_string(),
+                };
+                egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::Grid::new("about_paths").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for (what, path) in [("Settings", store::config_dir()), ("Data", store::data_dir())] {
+                            ui.label(RichText::new(what).color(p.muted));
+                            ui.add(egui::Label::new(RichText::new(short(&path)).monospace()).extend());
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new(egui_phosphor::bold::COPY).frame(false)).on_hover_text("Copy the path").clicked() {
+                                    ui.ctx().copy_text(path.display().to_string());
+                                }
+                                if ui.add(egui::Button::new(egui_phosphor::bold::FOLDER_OPEN).frame(false)).on_hover_text("Open the folder").clicked() {
+                                    store::open(&path);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Written in Rust with egui.").small().color(p.muted));
+                    ui.label(RichText::new("Fonts: Inter and JetBrains Mono (SIL OFL 1.1) · Icons: Phosphor (MIT)").small().color(p.muted));
+                });
+                ui.add_space(6.0);
+                // the licenses ask for their text to ship with every copy; this is that copy
+                egui::CollapsingHeader::new("Third-party licenses").show(ui, |ui| {
+                    let (fonts, crate_lines) = &*NOTICES;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(crates, false, "Fonts");
+                        ui.selectable_value(crates, true, "Rust crates");
+                    });
+                    let lines = if *crates { crate_lines } else { fonts };
+                    let font = egui::FontId::monospace(11.0);
+                    let row = ui.fonts_mut(|f| f.row_height(&font));
+                    egui::ScrollArea::both().id_salt(*crates).max_height(260.0).auto_shrink([false, true]).show_rows(ui, row, lines.len(), |ui, range| {
+                        for l in &lines[range] {
+                            ui.add(egui::Label::new(RichText::new(*l).font(font.clone())).extend());
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new("© 2026 Incept0s · MIT License").small().color(p.muted)));
             });
         });
         self.s.about_open = open;
@@ -2071,3 +2142,13 @@ impl eframe::App for App {
         self.save_sheets();
     }
 }
+
+/// THIRD-PARTY-NOTICES.txt split into the fonts part and the crates part, one entry per line.
+static NOTICES: std::sync::LazyLock<(Vec<&'static str>, Vec<&'static str>)> = std::sync::LazyLock::new(|| {
+    let all = include_str!("../THIRD-PARTY-NOTICES.txt");
+    let at = all.find(CRATES_HEADING).unwrap_or(all.len());
+    (all[..at].lines().collect(), all[at..].lines().collect())
+});
+
+/// The first line of the generated crate part (scripts/notices.sh writes it).
+const CRATES_HEADING: &str = "Rust crates compiled into Hematite";

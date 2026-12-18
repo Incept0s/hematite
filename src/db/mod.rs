@@ -11,6 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 pub type Cell = Option<String>;
 
@@ -62,6 +63,30 @@ impl DbError {
 thread_local! {
     /// This thread built an [`is_lost`] error; the session thread checks it after each job.
     static LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When the session thread's last job ended.
+    static LAST_JOB: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
+}
+
+/// Idle this long, a job first checks that the connection still answers.
+const IDLE: Duration = Duration::from_secs(120);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Wall-clock time, not `Instant`: on Linux and macOS `Instant` stops while the
+/// computer sleeps, and sleep is when connections die. A clock that went back counts as idle.
+fn idle_since(last: Option<SystemTime>, now: SystemTime) -> bool {
+    last.is_some_and(|t| now.duration_since(t).map_or(true, |d| d > IDLE))
+}
+
+/// After a pause, a short ping before the job: a connection that died while the
+/// computer slept would otherwise hang the next call until TCP gives up (about 15 minutes).
+fn check_idle(db: &mut dyn Db) -> R<()> {
+    if idle_since(LAST_JOB.get(), SystemTime::now())
+        && let Err(e) = db.ping(PING_TIMEOUT)
+    {
+        LOST.set(true);
+        return Err(DbError::new(format!("The connection did not answer after a pause, so it was closed. Run again to connect again. ({e})")));
+    }
+    Ok(())
 }
 
 impl std::fmt::Display for DbError {
@@ -211,6 +236,8 @@ pub trait Db: Send {
     fn source(&mut self, obj: &ObjRef, body: bool) -> R<String>;
     /// Names of tables, views and other objects for completion.
     fn completion_names(&mut self) -> R<Vec<String>>;
+    /// One round trip to the server that gives up after `timeout`.
+    fn ping(&mut self, timeout: Duration) -> R<()>;
     /// Columns of `target` as (name, type, nullable "Y"/"N"), for Oracle's DESCRIBE.
     fn describe(&mut self, target: &str) -> R<Table> {
         Err(DbError::new(format!("DESCRIBE {target}: not supported for this database")))
@@ -396,7 +423,8 @@ impl Session {
         busy.fetch_add(1, Ordering::SeqCst);
         let job: Job = Box::new(move |db| {
             LOST.set(false);
-            let r = catch_unwind(AssertUnwindSafe(|| f(db))).unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
+            let r = catch_unwind(AssertUnwindSafe(|| check_idle(db).and_then(|()| f(db)))).unwrap_or_else(|e| Err(DbError::new(panic_text(e))));
+            LAST_JOB.set(Some(SystemTime::now()));
             if LOST.take() {
                 lost.store(true, Ordering::SeqCst);
             }
@@ -463,3 +491,17 @@ pub fn next_tag() -> u64 {
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_check() {
+        let now = SystemTime::now();
+        assert!(!idle_since(None, now), "a new connection is not pinged");
+        assert!(!idle_since(Some(now - Duration::from_secs(30)), now));
+        assert!(idle_since(Some(now - Duration::from_secs(600)), now));
+        assert!(idle_since(Some(now + Duration::from_secs(60)), now), "the clock went back");
+    }
+}

@@ -107,6 +107,8 @@ pub struct Worksheet {
     ghost_asked: Option<(usize, usize)>,
     last_edit: Option<Instant>,
     ghost_failed: bool,
+    /// The ghost text shown came from the GROUP BY rule, not the model.
+    ghost_rule: bool,
 }
 
 static SHEET_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -295,7 +297,6 @@ fn resolve_alias(stmt: &str, alias: &str, d: Dialect) -> Option<String> {
     None
 }
 
-/// Tables named after FROM, JOIN, UPDATE and INTO.
 /// A name as the dictionary stores it: without quotes, otherwise folded the dialect's way.
 fn fold_name(d: Dialect, n: &str) -> String {
     match d {
@@ -319,6 +320,7 @@ fn floor_boundary(s: &str, i: usize) -> usize {
     (0..=i.min(s.len())).rev().find(|&j| s.is_char_boundary(j)).unwrap_or(0)
 }
 
+/// Tables named after FROM, JOIN, UPDATE and INTO.
 fn statement_tables(stmt: &str, d: Dialect) -> Vec<String> {
     let toks: Vec<_> = sql::tokenize(stmt, d).into_iter().filter(|t| !matches!(t.kind, Tok::Space | Tok::Comment)).collect();
     let mut out = Vec::new();
@@ -376,6 +378,7 @@ impl Worksheet {
             ghost_asked: None,
             last_edit: None,
             ghost_failed: false,
+            ghost_rule: false,
         }
     }
 
@@ -654,15 +657,24 @@ impl Worksheet {
     /// AI ghost text: once typing pauses at the end of a line, ask the local model
     /// for the rest of it; show the answer only if nothing moved meanwhile.
     fn ghost_tick(&mut self, st: &mut State, changed: bool, ctx: &egui::Context) {
+        let (at, len) = (self.editor.cursor_byte(), self.editor.text.len());
+        // right after GROUP BY: the select items without an aggregate, at once and without the model
+        if changed && let Some(text) = self.group_by_ghost(st) {
+            self.editor.ghost = Some(crate::editor::Ghost { at, len, text });
+            self.ghost_rule = true;
+            self.ghost_asked = Some((at, len));
+            return;
+        }
         let s = &st.store.settings;
         if !(s.ai && s.ai_complete) || !crate::ghost::installed() {
-            self.editor.ghost = None;
+            if !self.ghost_rule {
+                self.editor.ghost = None;
+            }
             return;
         }
         if changed {
             self.last_edit = Some(Instant::now());
         }
-        let (at, len) = (self.editor.cursor_byte(), self.editor.text.len());
         if let Some((a, l, task)) = self.ghost_task.as_mut()
             && let Some(r) = task.poll()
         {
@@ -670,7 +682,8 @@ impl Worksheet {
             self.ghost_task = None;
             match r {
                 Ok(text) if !text.is_empty() && (a, l) == (at, len) && self.editor.completion.is_none() => {
-                    self.editor.ghost = Some(crate::editor::Ghost { at, len, text })
+                    self.editor.ghost = Some(crate::editor::Ghost { at, len, text });
+                    self.ghost_rule = false;
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -710,6 +723,20 @@ impl Worksheet {
         let schema = self.ghost_schema(st, d);
         self.ghost_asked = Some((at, len));
         self.ghost_task = Some((at, len, Task::spawn(ctx, move || crate::ghost::suggest(prefix, suffix, schema))));
+    }
+
+    /// GROUP BY ghost text, when the cursor ends a line right after GROUP BY.
+    fn group_by_ghost(&self, st: &State) -> Option<String> {
+        let d = self.dialect(st);
+        let text = &self.editor.text;
+        let at = self.editor.cursor_byte();
+        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        if self.editor.selection_bytes().is_some() || !text[at..line_end].trim().is_empty() {
+            return None;
+        }
+        let stmt = self.target(d, false).into_iter().next().filter(|s| s.start <= at)?;
+        let cols = sql::group_by_columns(&text[stmt.start..at], d)?;
+        Some(if text[..at].ends_with(char::is_whitespace) { cols } else { format!(" {cols}") })
     }
 
     /// The schema for the model: the statement's tables with their columns, then the other names.
