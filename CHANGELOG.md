@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.0 (2026-12-18)
+
+* **Ghost text.** Right after `GROUP BY`, the select items without an
+  aggregate appear in grey; Tab takes them, Esc drops them. This needs no AI.
+  With AI on, **Settings → AI → Suggest the rest of the line** shows the rest
+  of any line from a local model (Qwen2.5-Coder 1.5B in llama.cpp, about
+  1.7 GB, downloaded once on request and checked against pinned SHA-256
+  sums). Nothing is sent anywhere.
+* **AI switch.** AI features are off after a fresh install. While they are
+  off, `hematite mcp` does not start. If you use Hematite with Claude Code or
+  another MCP client, turn them on under **Settings → AI** after updating.
+* **Error lines.** Every statement that fails gets a red line and its error
+  message beside the code, not only the first one; PL/SQL compile errors too.
+* **Fonts.** Pick the interface and editor font from the fonts installed on
+  your computer (Settings); Inter and JetBrains Mono stay the default.
+* **After sleep.** A connection that died while the computer slept no longer
+  hangs the next query for about 15 minutes: after two idle minutes Hematite
+  checks it first and, if it does not answer within a few seconds, closes it;
+  the next run connects again.
+* **Snippets.** Ready-made SQL per database in the editor's right-click menu
+  and the toolbar's "more" menu.
+* **SQLcl.** The SQLcl console offers to download SQLcl from oracle.com when
+  it is missing.
+* **Look.** Every dialog has the same title bar with a round close button;
+  hover fades in and out; the keyboard shortcuts window shows keys as keycaps
+  and lists the ones it was missing. The About page is new: links, the
+  settings and data folders with copy and open buttons, and the licenses.
+* **Licenses.** The license texts of the Rust crates Hematite is built from
+  are in THIRD-PARTY-NOTICES.txt, in every package and under About.
+
 ## 0.2.2 (2026-12-15)
 
 * Oracle connections send a keepalive probe every minute (`expire_time=1`),
