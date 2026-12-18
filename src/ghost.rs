@@ -5,7 +5,7 @@
 
 use crate::db::{DbError, R};
 use crate::store::command;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -122,7 +122,30 @@ pub fn install() -> Result<(), String> {
 struct Server {
     child: Child,
     port: u16,
-    key: String,
+}
+
+/// The server's API key, and the header that sends it; per process, as each
+/// running Hematite has its own server.
+fn key_file() -> PathBuf {
+    dir().join(format!("server-{}.key", std::process::id()))
+}
+
+fn auth_file() -> PathBuf {
+    dir().join(format!("server-{}.auth", std::process::id()))
+}
+
+/// A file only this user can read (on Unix), made fresh so old permissions do not carry over.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(text.as_bytes())
 }
 
 static SERVER: Mutex<Option<Server>> = Mutex::new(None);
@@ -165,38 +188,41 @@ fn spawn(mut cmd: std::process::Command) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
-/// The running server's port and API key; starts it on first use.
-fn ensure_server() -> Result<(u16, String), String> {
+/// The running server's port; starts it on first use.
+fn ensure_server() -> Result<u16, String> {
     let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = slot.as_mut()
         && matches!(s.child.try_wait(), Ok(None))
     {
-        return Ok((s.port, s.key.clone()));
+        return Ok(s.port);
     }
     let bin = server_bin().ok_or("llama.cpp is not installed.")?;
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
-    // other local users must not use the server: it answers only with this key
+    // other local users must not use the server: it answers only with this key, which
+    // goes through files only we can read, not the command lines that `ps` shows
     let key = {
-        use sha2::Digest;
-        let seed = format!("{:?}{}{port}", Instant::now(), std::process::id());
-        format!("{:x}", sha2::Sha256::digest(seed.as_bytes()))
+        use std::hash::{BuildHasher, Hasher};
+        let part = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!("{:016x}{:016x}", part(), part())
     };
+    write_private(&key_file(), &key).and_then(|()| write_private(&auth_file(), &format!("Authorization: Bearer {key}\n"))).map_err(|e| e.to_string())?;
     let mut cmd = command(&bin);
     cmd.arg("-m")
         .arg(model())
-        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-c", "4096", "--api-key", &key])
+        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-c", "4096", "--api-key-file"])
+        .arg(key_file())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let child = spawn(cmd).map_err(|e| format!("{}: {e}", bin.display()))?;
-    *slot = Some(Server { child, port, key: key.clone() });
+    *slot = Some(Server { child, port });
     // loading the model takes a second or two
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(60) {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let up = command("curl").args(["-sf", "-o", null]).arg(format!("http://127.0.0.1:{port}/health")).status().is_ok_and(|s| s.success());
         if up {
-            return Ok((port, key));
+            return Ok(port);
         }
         if let Some(s) = slot.as_mut()
             && !matches!(s.child.try_wait(), Ok(None))
@@ -214,13 +240,15 @@ pub fn stop() {
     if let Some(mut s) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = s.child.kill();
         let _ = s.child.wait();
+        let _ = std::fs::remove_file(key_file());
+        let _ = std::fs::remove_file(auth_file());
     }
 }
 
 /// The rest of the line after `prefix`, given the text after the cursor and
 /// the schema (as SQL) for context. Empty when the model has nothing.
 pub fn suggest(prefix: String, suffix: String, schema: String) -> R<String> {
-    let (port, key) = ensure_server().map_err(DbError::new)?;
+    let port = ensure_server().map_err(DbError::new)?;
     let body = serde_json::json!({
         "input_prefix": prefix,
         "input_suffix": suffix,
@@ -233,7 +261,7 @@ pub fn suggest(prefix: String, suffix: String, schema: String) -> R<String> {
     let mut child = command("curl")
         .args(["-sf", "-m", "10", "-H", "Content-Type: application/json", "--data-binary", "@-"])
         .arg("-H")
-        .arg(format!("Authorization: Bearer {key}"))
+        .arg(format!("@{}", auth_file().display()))
         .arg(format!("http://127.0.0.1:{port}/infill"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

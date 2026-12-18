@@ -628,6 +628,81 @@ pub fn single_table_select(stmt: &str, d: Dialect) -> Option<SelectShape> {
     Some(SelectShape { table, insert_at, star, qualifier })
 }
 
+/// A select item that calls one of these stays out of GROUP BY.
+const AGGREGATES: &[&str] = &[
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "LISTAGG", "STRING_AGG", "ARRAY_AGG", "GROUP_CONCAT", "JSON_ARRAYAGG",
+    "JSON_OBJECTAGG", "JSON_AGG", "JSONB_AGG", "XMLAGG", "MEDIAN", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE",
+    "VAR_POP", "VAR_SAMP", "BIT_AND", "BIT_OR", "BIT_XOR", "BOOL_AND", "BOOL_OR", "EVERY", "COLLECT", "CORR",
+    "PERCENTILE_CONT", "PERCENTILE_DISC", "APPROX_COUNT_DISTINCT",
+];
+
+/// For a statement that so far ends in GROUP BY: its select items that call no
+/// aggregate, without their aliases, as the GROUP BY needs them.
+pub fn group_by_columns(prefix: &str, d: Dialect) -> Option<String> {
+    let toks: Vec<Token> = tokenize(prefix, d).into_iter().filter(|t| !matches!(t.kind, Tok::Space | Tok::Comment)).collect();
+    let text = |t: &Token| &prefix[t.start..t.end];
+    let up = |t: &Token| text(t).to_uppercase();
+    let n = toks.len();
+    if n < 2 || up(&toks[n - 2]) != "GROUP" || up(&toks[n - 1]) != "BY" {
+        return None;
+    }
+    // the SELECT and FROM at the GROUP BY's own depth, so subqueries do not count
+    let mut depth = 0;
+    let depths: Vec<i32> = toks
+        .iter()
+        .map(|t| {
+            depth -= (text(t) == ")") as i32;
+            let here = depth;
+            depth += (text(t) == "(") as i32;
+            here
+        })
+        .collect();
+    let at = depths[n - 1];
+    let select = (0..n - 2).rev().find(|&i| depths[i] == at && up(&toks[i]) == "SELECT")?;
+    let from = (select + 1..n - 2).find(|&i| depths[i] == at && up(&toks[i]) == "FROM")?;
+    let mut first = select + 1;
+    while toks.get(first).is_some_and(|t| matches!(up(t).as_str(), "DISTINCT" | "ALL" | "UNIQUE")) {
+        first += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut item = first;
+    for i in first..=from {
+        if i < from && !(depths[i] == at && text(&toks[i]) == ",") {
+            continue;
+        }
+        let mut t = &toks[item..i];
+        item = i + 1;
+        let calls = |w: &[&str]| t.windows(2).any(|p| p[0].kind == Tok::Word && w.contains(&up(&p[0]).as_str()) && text(&p[1]) == "(");
+        // window functions, and scalar subqueries (Oracle allows no subquery in GROUP BY)
+        let analytic = t.iter().any(|x| matches!(up(x).as_str(), "OVER" | "SELECT"));
+        let plain_value = t.len() == 1 && matches!(t[0].kind, Tok::Number | Tok::Str | Tok::Bind);
+        if t.is_empty() || calls(AGGREGATES) || analytic || plain_value || text(&t[t.len() - 1]) == "*" {
+            continue;
+        }
+        // alias: `expr AS name` or `expr name`
+        let k = t.len();
+        if k >= 3 && up(&t[k - 2]) == "AS" {
+            t = &t[..k - 2];
+        } else if k >= 2
+            && matches!(t[k - 1].kind, Tok::Word | Tok::Quoted)
+            && !matches!(up(&t[k - 1]).as_str(), "END" | "NULL" | "TRUE" | "FALSE")
+            && (matches!(t[k - 2].kind, Tok::Word | Tok::Quoted | Tok::Number | Tok::Str) || text(&t[k - 2]) == ")")
+        {
+            t = &t[..k - 1];
+        }
+        // the tokens as written, with one space wherever there was white space or a comment
+        let mut s = String::new();
+        for (j, x) in t.iter().enumerate() {
+            if j > 0 && x.start > t[j - 1].end {
+                s.push(' ');
+            }
+            s.push_str(text(x));
+        }
+        out.push(s);
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
 /// The statement with `rid` as its first column; a bare `*` becomes `qualifier.*`.
 pub fn with_row_id(stmt: &str, s: &SelectShape, rid: &str) -> String {
     let mut out = format!("{} {rid},", &stmt[..s.insert_at]);
@@ -831,5 +906,17 @@ mod tests {
         assert_eq!(ident("Order", Dialect::Postgres), "\"Order\"");
         assert_eq!(ident("user", Dialect::Postgres), "\"user\"");
         assert_eq!(line_col("ab\ncd", 4), (2, 2));
+    }
+
+    #[test]
+    fn group_by_suggestion() {
+        let g = |s: &str| group_by_columns(s, Dialect::Oracle);
+        assert_eq!(g("select d.dname, e.job, count(*) n, sum(e.sal) from emp e join dept d on d.deptno = e.deptno group by").as_deref(), Some("d.dname, e.job"));
+        assert_eq!(g("SELECT DISTINCT upper(ename) AS u, 'x', COUNT(*) FROM emp GROUP BY ").as_deref(), Some("upper(ename)"));
+        assert_eq!(g("select case when sal > 1000 then 'hi' else 'lo' end, -- band\n count(*) from emp group by").as_deref(), Some("case when sal > 1000 then 'hi' else 'lo' end"));
+        assert_eq!(g("select x from (select deptno, max(sal) m from emp group by").as_deref(), Some("deptno"));
+        assert_eq!(g("select deptno, (select count(*) from dept) c, avg(sal) from emp group by").as_deref(), Some("deptno"));
+        assert_eq!(g("select count(*) from emp group by"), None);
+        assert_eq!(g("select deptno from emp where"), None);
     }
 }

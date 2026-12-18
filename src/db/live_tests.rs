@@ -308,3 +308,17 @@ fn autotrace_everywhere() {
     let t = db.autotrace("select count(*) from hematite_t", &[]).unwrap();
     assert!(t.rows.iter().any(|r| r[0].as_deref().unwrap_or("").contains("actual time")), "{t:?}");
 }
+
+#[test]
+#[ignore]
+fn ping_everywhere() {
+    let t = std::time::Duration::from_secs(5);
+    for mut db in [oracle(), pg(), my()] {
+        db.ping(t).unwrap();
+        // with an open cursor that is paged on afterwards
+        let (_, more, tag) = rows(db.exec("select 1 from (select 1 union all select 2) x", &[], 1).unwrap_or_else(|_| db.exec("select 1 from dual connect by level <= 2", &[], 1).unwrap()));
+        assert!(more);
+        db.ping(t).unwrap();
+        assert_eq!(db.fetch(tag, 10).unwrap().0.len(), 1);
+    }
+}

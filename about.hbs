@@ -1,0 +1,17 @@
+Rust crates compiled into Hematite
+================================================================================
+
+Generated from Cargo.lock by scripts/notices.sh with cargo-about. Each license
+text follows the list of crates it covers.
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}}
+--------------------------------------------------------------------------------
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
