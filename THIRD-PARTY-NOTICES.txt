@@ -8035,7 +8035,7 @@ SOFTWARE.
 MIT License
 --------------------------------------------------------------------------------
 Used by:
-  hematite 0.2.2
+  hematite 0.3.0
 
 MIT License
 
