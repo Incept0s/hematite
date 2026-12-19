@@ -9,7 +9,7 @@ they do not hide text; the font file itself is unchanged.)
 
 - Inter (Regular, SemiBold): SIL Open Font License 1.1
 - JetBrains Mono (Regular): SIL Open Font License 1.1
-- Phosphor Icons (Bold): MIT License
+- Phosphor Icons (Bold, Regular): MIT License
 - Ubuntu Light: Ubuntu Font Licence 1.0 (bundled by egui)
 - Hack (Regular): MIT License and Bitstream Vera License (bundled by egui)
 - Noto Emoji (Regular): SIL Open Font License 1.1 (bundled by egui)

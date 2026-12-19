@@ -15,7 +15,7 @@ const HEAD: f32 = 26.0;
 const LINE: f32 = 18.0;
 const MAX_COLS: usize = 16;
 
-fn cols_sql(d: Dialect) -> &'static str {
+pub fn cols_sql(d: Dialect) -> &'static str {
     match d {
         Dialect::Oracle => {
             "SELECT c.table_name, c.column_name, c.data_type FROM all_tab_columns c JOIN all_tables t \
@@ -35,7 +35,7 @@ fn cols_sql(d: Dialect) -> &'static str {
 }
 
 /// (table, column, 'P' or 'R', referenced table) for primary and foreign key columns.
-fn keys_sql(d: Dialect) -> &'static str {
+pub fn keys_sql(d: Dialect) -> &'static str {
     match d {
         Dialect::Oracle => {
             "SELECT cc.table_name, cc.column_name, c.constraint_type, r.table_name FROM all_constraints c \

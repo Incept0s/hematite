@@ -49,6 +49,29 @@ pub struct Grid {
     editing: Option<(usize, usize, String, bool)>,
     viewer: Option<(usize, usize, String)>,
     scroll_to: Option<usize>,
+    /// Rows beyond these can no longer be fetched: another statement took the cursor.
+    pub cut: bool,
+    /// Draw a bar behind each number (Graphite design); with the row count they were
+    /// computed for, the largest value per column (0: no bars), and whether there is room.
+    pub bars: bool,
+    bar_max: Option<(usize, Vec<f64>)>,
+    bar_room: Option<bool>,
+}
+
+/// Widest bar of a numeric column.
+const BAR_W: f32 = 90.0;
+
+/// Numbers that name a thing instead of measuring it.
+fn is_key(name: &str) -> bool {
+    let n = name.to_uppercase();
+    n == "ID" || ["_ID", "_NO", "_NR", "_KEY", "YEAR"].iter().any(|e| n.ends_with(e))
+}
+
+/// A sum or average without float noise: at most four decimals.
+fn plain_number(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }
 
 impl Grid {
@@ -71,12 +94,50 @@ impl Grid {
             editing: None,
             viewer: None,
             scroll_to: None,
+            cut: false,
+            bars: false,
+            bar_max: None,
+            bar_room: None,
         }
+    }
+
+    /// The largest value of each column that gets bars; 0 for text, keys,
+    /// columns with negative numbers and columns with one value throughout.
+    fn bar_maxima(&self) -> Vec<f64> {
+        let max = |c: usize| {
+            let col = &self.table.cols[c];
+            if !col.numeric || is_key(&col.name) {
+                return 0.0;
+            }
+            let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+            for v in self.table.rows.iter().filter_map(|r| r.get(c)?.as_deref()?.parse::<f64>().ok()) {
+                (lo, hi) = (lo.min(v), hi.max(v));
+            }
+            if lo >= 0.0 && hi > lo && hi.is_finite() { hi } else { 0.0 }
+        };
+        (0..self.table.cols.len()).map(max).collect()
+    }
+
+    /// Number of selected cells, and sum and average when at least two of them are numbers.
+    pub fn selection_stats(&self) -> Option<(usize, Option<(String, String)>)> {
+        let (rows, cols) = self.selection()?;
+        let n = rows.clone().count() * cols.clone().count();
+        // shortcut: no sum beyond 50000 cells, it is added up again every frame
+        if !(2..=50_000).contains(&n) {
+            return (n > 1).then_some((n, None));
+        }
+        let numeric: Vec<usize> = cols.filter(|&c| self.table.cols.get(c).is_some_and(|c| c.numeric)).collect();
+        let values: Vec<f64> = rows
+            .filter_map(|vr| self.order.get(vr).copied())
+            .flat_map(|r| numeric.iter().filter_map(move |&c| self.value(r, c).as_deref()?.parse::<f64>().ok()))
+            .collect();
+        let sum: f64 = values.iter().sum();
+        Some((n, (values.len() > 1).then(|| (plain_number(sum), plain_number(sum / values.len() as f64)))))
     }
 
     pub fn append(&mut self, rows: Vec<Vec<Cell>>, more: bool) {
         self.table.rows.extend(rows);
-        self.more = more;
+        self.more = more && !self.cut;
         self.fetching = false;
     }
 
@@ -267,6 +328,9 @@ impl Grid {
         let n = self.table.rows.len();
         let shown = if self.filter.is_empty() { String::new() } else { format!("{} of ", self.order.len()) };
         let more = if self.more { "+" } else { "" };
+        if self.cut && self.filter.is_empty() {
+            return format!("first {n} rows");
+        }
         format!("{shown}{n}{more} row{}", if n == 1 { "" } else { "s" })
     }
 
@@ -336,20 +400,46 @@ impl Grid {
         let mut action = None;
         self.handle_keys(ui, n);
 
-        let row_h = (font_size * 1.45).max(20.0);
+        let graphite = theme::graphite();
+        let tone = theme::tone(ui.visuals().dark_mode);
+        let row_h = if graphite { (font_size * 1.8).max(22.0) } else { (font_size * 1.45).max(20.0) };
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-        let widths: Vec<f32> = self
+        // characters of the longest value among the first rows
+        let value_len = |c: usize| {
+            let len = |r: &Vec<Cell>| r.get(c).and_then(|v| v.as_deref()).map_or(null_text.len(), |v| v.lines().next().unwrap_or("").chars().count());
+            self.table.rows.iter().take(200).map(len).max().unwrap_or(0)
+        };
+        // Graphite's header has an icon in front of the name
+        let extra = if graphite { 5 } else { 2 };
+        let mut widths: Vec<f32> = self
             .visible_cols()
             .map(|c| {
-                let longest = std::iter::once(self.table.cols[c].name.chars().count() + 2)
-                    .chain(self.table.rows.iter().take(200).map(|r| {
-                        r.get(c).and_then(|v| v.as_deref()).map_or(null_text.len(), |v| v.lines().next().unwrap_or("").chars().count())
-                    }))
-                    .max()
-                    .unwrap_or(4);
+                let longest = value_len(c).max(self.table.cols[c].name.chars().count() + extra);
                 (longest.clamp(4, 48) as f32) * char_w + 18.0
             })
             .collect();
+        // width of the numbers in front of the bars, per table column; 0 without bars
+        let mut num_w = vec![0.0f32; self.table.cols.len()];
+        if graphite && self.bars {
+            if self.bar_max.as_ref().is_none_or(|(rows, _)| *rows != self.table.rows.len()) {
+                self.bar_max = Some((self.table.rows.len(), self.bar_maxima()));
+            }
+            let max = &self.bar_max.as_ref().unwrap().1;
+            let barred: Vec<usize> = self.visible_cols().filter(|&c| max[c] > 0.0).collect();
+            let full = |c: usize| value_len(c) as f32 * char_w + 24.0 + BAR_W;
+            // bars only where they do not push columns out of view
+            let total: f32 = self.visible_cols().zip(&widths).map(|(c, &w)| if barred.contains(&c) { w.max(full(c)) } else { w } + 18.0).sum();
+            if *self.bar_room.get_or_insert(total + 60.0 <= ui.available_width()) {
+                for c in barred {
+                    widths[c - self.hidden] = widths[c - self.hidden].max(full(c));
+                    num_w[c] = value_len(c) as f32 * char_w + 4.0;
+                }
+            }
+        }
+        let bar_max = self.bar_max.as_ref().map(|m| m.1.clone()).unwrap_or_default();
+        let selection = self.selection();
+        // left and right of a cell's content; fills and outlines cover it too
+        let pad = if graphite { 9.0 } else { 4.0 };
         let digits = (n.max(1) as f32).log10().floor() + 1.0;
         let editable = self.edits.is_some();
         let mut clicked: Option<(usize, usize, bool)> = None;
@@ -361,9 +451,11 @@ impl Grid {
         let mut menu_pick: Option<MenuAction> = None;
         let mut editing = self.editing.take();
 
+        let margin = if graphite { egui::Margin::symmetric(9, 0) } else { ui.visuals().table.cell_margin };
         let mut tb = TableBuilder::new(ui)
             .id_salt(self.id)
-            .striped(true)
+            .striped(!graphite)
+            .cell_margin(margin)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
@@ -379,9 +471,9 @@ impl Grid {
         let hidden = self.hidden;
         let ncols = self.table.cols.len();
         let header_bg = |ui: &egui::Ui| {
-            let r = ui.max_rect().expand2(egui::vec2(4.0, 0.0));
+            let r = ui.max_rect().expand2(egui::vec2(pad, 0.0));
             // the panel colour, not the stripe colour, so the header never reads as a row
-            ui.painter().rect_filled(r, 0.0, ui.visuals().panel_fill);
+            ui.painter().rect_filled(r, 0.0, if graphite { ui.visuals().window_fill } else { ui.visuals().panel_fill });
             ui.painter().hline(r.x_range(), r.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
         };
         let table = tb.header(row_h + 4.0, |mut h| {
@@ -398,8 +490,20 @@ impl Grid {
                         Some((sc, false)) if sc == c => format!(" {}", icon::CARET_DOWN),
                         _ => String::new(),
                     };
+                    let title: egui::WidgetText = if graphite {
+                        let ty = col.ty.to_uppercase();
+                        let kind = if col.numeric { icon::HASH } else if ty.contains("DATE") || ty.contains("TIME") { icon::CALENDAR_BLANK } else { icon::TEXT_AA };
+                        let mut job = egui::text::LayoutJob::default();
+                        let mut add = |s: &str, size: f32, c| job.append(s, 0.0, egui::TextFormat { font_id: theme::semibold(size), color: c, valign: Align::Center, ..Default::default() });
+                        add(kind, 12.0, tone.faint);
+                        add(&format!("  {}", col.name), 12.0, if arrow.is_empty() { p.muted } else { tone.strong });
+                        add(&arrow, 11.0, p.accent);
+                        job.into()
+                    } else {
+                        RichText::new(format!("{}{arrow}", col.name)).font(crate::theme::semibold(13.0)).strong().into()
+                    };
                     let r = ui
-                        .add(egui::Label::new(RichText::new(format!("{}{arrow}", col.name)).font(crate::theme::semibold(13.0)).strong()).sense(Sense::click()).truncate())
+                        .add(egui::Label::new(title).sense(Sense::click()).truncate())
                         .on_hover_text(if col.ty.is_empty() { "Click to sort".to_string() } else { format!("{}\nClick to sort", col.ty) });
                     if r.clicked() {
                         sort_click = Some(c);
@@ -454,8 +558,22 @@ impl Grid {
                         } else {
                             None
                         };
+                        let cell = ui.max_rect().expand2(egui::vec2(pad, 0.0));
                         if let Some(bg) = bg {
-                            ui.painter().rect_filled(ui.max_rect().expand2(egui::vec2(4.0, 0.0)), 0.0, bg);
+                            ui.painter().rect_filled(cell, 0.0, bg);
+                        }
+                        if graphite && selected && let Some((rows, cols)) = &selection {
+                            // one outline around the whole block
+                            let (r, s) = (cell.shrink(0.5), egui::Stroke::new(1.5, p.accent));
+                            let edges = [
+                                (vr == *rows.start(), [r.left_top(), r.right_top()]),
+                                (vr == *rows.end(), [r.left_bottom(), r.right_bottom()]),
+                                (c == *cols.start(), [r.left_top(), r.left_bottom()]),
+                                (c == *cols.end(), [r.right_top(), r.right_bottom()]),
+                            ];
+                            for (_, line) in edges.into_iter().filter(|e| e.0) {
+                                ui.painter().line_segment(line, s);
+                            }
                         }
                         if is_editing {
                             let Some((_, _, buf, first)) = editing.as_mut() else { return };
@@ -483,7 +601,19 @@ impl Grid {
                         }
                         .font(font.clone());
                         let label = egui::Label::new(text).truncate().selectable(false);
-                        if numeric && value.is_some() {
+                        if num_w[c] > 0.0 && value.is_some() {
+                            // the number first, right-aligned; the bars start at one common line
+                            let full = ui.max_rect();
+                            let split = full.left() + num_w[c];
+                            let part = egui::UiBuilder::new().max_rect(full.with_max_x(split)).layout(Layout::right_to_left(Align::Center));
+                            ui.scope_builder(part, |ui| ui.add(label));
+                            let share = value.as_deref().and_then(|v| v.parse::<f64>().ok()).map_or(0.0, |v| (v / bar_max[c]).clamp(0.0, 1.0)) as f32;
+                            let room = (full.right() - 6.0 - split - 12.0).max(0.0);
+                            if share > 0.0 {
+                                let at = egui::pos2(split + 12.0, full.center().y - 3.0);
+                                ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::vec2((room * share).max(2.0), 6.0)), 1.5, tone.bar);
+                            }
+                        } else if numeric && value.is_some() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(label));
                         } else {
                             ui.add(label);
@@ -755,5 +885,39 @@ impl ExportDlg {
             ev = ExportEvent::Close;
         }
         ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid() -> Grid {
+        let col = |name: &str, numeric| Col { name: name.into(), ty: String::new(), numeric };
+        let rows = [("1", "Graz", "0.1", "5", "-1"), ("2", "Villach", "0.2", "5", "2"), ("3", "Treffen", "", "5", "3")];
+        let cell = |v: &str| (!v.is_empty()).then(|| v.to_string());
+        let table = Table {
+            cols: vec![col("SITE_ID", true), col("SITE", false), col("SEEING", true), col("SAME", true), col("DELTA", true)],
+            rows: rows.iter().map(|r| vec![cell(r.0), cell(r.1), cell(r.2), cell(r.3), cell(r.4)]).collect(),
+        };
+        let mut g = Grid::new(table, false, 0);
+        g.ensure_order();
+        g
+    }
+
+    #[test]
+    fn bars_only_where_they_compare() {
+        // key, text, measured, constant, negative
+        assert_eq!(grid().bar_maxima(), [0.0, 0.0, 0.2, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn sums_the_selection() {
+        let mut g = grid();
+        assert_eq!(g.selection_stats(), None);
+        (g.anchor, g.cursor) = (Some((0, 1)), Some((2, 2)));
+        assert_eq!(g.selection_stats(), Some((6, Some(("0.3".into(), "0.15".into())))));
+        (g.anchor, g.cursor) = (Some((0, 1)), Some((1, 1)));
+        assert_eq!(g.selection_stats(), Some((2, None)));
     }
 }

@@ -13,7 +13,7 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 egui = { version = "0.38", features = ["experimental"] }
 egui_extras = { version = "0.38", default-features = false }
 egui_dock = { version = "0.23", features = ["serde"] }
-egui-phosphor = { version = "0.15", default-features = false, features = ["bold"] }
+egui-phosphor = { version = "0.15", default-features = false, features = ["bold", "regular"] }
 oracle = "0.6"
 postgres = "0.19"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }

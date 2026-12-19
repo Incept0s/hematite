@@ -4,7 +4,7 @@
 use crate::db::{ConnectParams, ObjRef, Session, Task, Tls};
 use crate::objview::ObjectView;
 use crate::sql::Dialect;
-use crate::store::{self, ConnConfig, Store, ThemePref};
+use crate::store::{self, ConnConfig, Design, Env, Store, ThemePref};
 use crate::theme;
 use crate::tree::ConnTree;
 use crate::worksheet::Worksheet;
@@ -15,6 +15,8 @@ use egui_phosphor::bold as icon;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+mod graphite;
 
 /// A saved connection while the app runs.
 #[derive(Default)]
@@ -30,6 +32,11 @@ pub struct Live {
     password_asked: bool,
     pub error: Option<String>,
     pub tx_pending: bool,
+    /// Rows changed in the open transaction, and whether something else changed too (PL/SQL, DDL).
+    tx_rows: u64,
+    tx_other: bool,
+    /// How each transaction so far ended: committed or not.
+    pub tx_ends: Vec<bool>,
     pub autocommit: bool,
     pub tree: ConnTree,
     pub names: Option<Vec<String>>,
@@ -40,6 +47,33 @@ pub struct Live {
     pub then: Vec<Action>,
 }
 
+impl Live {
+    /// A step of the open transaction changed `rows` rows (`None`: it cannot be told).
+    pub fn tx_add(&mut self, rows: Option<u64>) {
+        self.tx_pending = true;
+        match rows {
+            Some(n) => self.tx_rows += n,
+            None => self.tx_other = true,
+        }
+    }
+
+    pub fn tx_end(&mut self, committed: bool) {
+        if std::mem::take(&mut self.tx_pending) {
+            self.tx_ends.push(committed);
+        }
+        (self.tx_rows, self.tx_other) = (0, false);
+    }
+
+    /// What is not committed yet, in words.
+    pub fn tx_label(&self) -> String {
+        match self.tx_rows {
+            n if n == 0 || self.tx_other => "Uncommitted changes".into(),
+            1 => "1 row not committed".into(),
+            n => format!("{n} rows not committed"),
+        }
+    }
+}
+
 pub enum Action {
     NewSheet { conn: Option<String>, text: String, path: Option<PathBuf> },
     /// Open a worksheet for the connection unless one is open already.
@@ -47,6 +81,8 @@ pub enum Action {
     /// End every open transaction, then quit.
     Quit { commit: bool },
     OpenObject { conn: String, obj: ObjRef },
+    /// Open an object on its SQL tab.
+    OpenDdl { conn: String, obj: ObjRef },
     Disconnect(String),
     EndTx { conn: String, commit: bool, then_disconnect: bool },
     DeleteConn(String),
@@ -140,6 +176,13 @@ pub struct State {
     copy: Option<crate::copy::CopyDlg>,
     tests: Option<crate::utplsql::TestDlg>,
     git_pick: Option<Task<Option<PathBuf>>>,
+    /// Graphite: the command palette, the logo once loaded, the table shown under the tree, and the tabs
+    /// whose content was drawn (last frame, and this one so far).
+    palette: Option<graphite::Palette>,
+    logo: Option<egui::TextureHandle>,
+    pub inspect: Option<(String, ObjRef)>,
+    shown: Vec<u64>,
+    showing: Vec<u64>,
     pub updater: crate::update::Updater,
 }
 
@@ -156,6 +199,13 @@ impl State {
     pub fn conn_name(&self, id: &str) -> String {
         let name = self.store.conn(id).map(|c| c.name.clone()).unwrap_or_else(|| "(deleted connection)".into());
         if id.contains('#') { format!("{name} · own session") } else { name }
+    }
+
+    /// The connection's own colour, or the one of its environment.
+    pub fn conn_color(&self, id: &str) -> Option<egui::Color32> {
+        let c = self.store.conn(id)?;
+        let dark = self.ctx.global_style().visuals.dark_mode;
+        c.color.map(|c| egui::Color32::from_rgb(c[0], c[1], c[2])).or(c.env.map(|e| theme::env_color(e, dark)))
     }
 
     pub fn dialect(&self, id: &str) -> Dialect {
@@ -235,11 +285,12 @@ impl State {
             l.connecting = None;
             l.meta_connecting = None;
             l.meta_failed = false;
-            l.tx_pending = false;
+            l.tx_end(false);
             l.tree = ConnTree::default();
             l.names = None;
             l.columns.clear();
         }
+        self.inspect.take_if(|(c, _)| c == id);
     }
 
     pub fn request_disconnect(&mut self, id: &str) {
@@ -263,7 +314,7 @@ impl State {
         let ctx = self.ctx.clone();
         let s = self.main(id)?;
         let t = s.run(&ctx, move |db| if commit { db.commit() } else { db.rollback() });
-        self.live(id).tx_pending = false;
+        self.live(id).tx_end(commit);
         Some(t)
     }
 
@@ -396,6 +447,36 @@ impl Tab {
             Tab::Debug(d) => d.id,
         }
     }
+
+    fn conn(&self) -> Option<&str> {
+        match self {
+            Tab::Sheet(w) => w.conn.as_deref(),
+            Tab::Object(o) => Some(&o.conn),
+            Tab::Reports(r) => Some(&r.conn),
+            Tab::Diagram(g) => Some(&g.conn),
+            Tab::Compare(c) => Some(&c.src_conn),
+            Tab::Notebook(n) => n.conn.as_deref(),
+            Tab::Git(_) => None,
+            Tab::Console(c) => Some(&c.conn),
+            Tab::Debug(d) => Some(&d.conn),
+        }
+    }
+}
+
+impl State {
+    fn tab_body(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        match tab {
+            Tab::Sheet(w) => w.ui(ui, self),
+            Tab::Object(o) => o.ui(ui, self),
+            Tab::Reports(r) => r.ui(ui, self),
+            Tab::Diagram(g) => g.ui(ui, self),
+            Tab::Compare(c) => c.ui(ui, self),
+            Tab::Notebook(n) => n.ui(ui, self),
+            Tab::Git(g) => g.ui(ui, self),
+            Tab::Console(c) => c.ui(ui, self),
+            Tab::Debug(d) => d.ui(ui, self),
+        }
+    }
 }
 
 impl TabViewer for State {
@@ -428,6 +509,17 @@ impl TabViewer for State {
         let size = egui::TextStyle::Body.resolve(&style).size;
         let fmt = |color, size: f32| egui::TextFormat { font_id: egui::FontId::proportional(size), color, ..Default::default() };
         let mut job = egui::text::LayoutJob::default();
+        if theme::graphite() {
+            // the connection by its colour; its name is in the tooltip and the top bar
+            let color = tab.conn().and_then(|c| self.conn_color(c)).unwrap_or(p.muted);
+            let lead = if matches!(tab, Tab::Sheet(_)) { "●" } else { glyph };
+            job.append(lead, 0.0, fmt(color, size));
+            job.append(&name, 8.0, fmt(egui::Color32::PLACEHOLDER, size));
+            if dirty {
+                job.append(" •", 0.0, fmt(p.muted, size));
+            }
+            return job.into();
+        }
         // PLACEHOLDER takes the dock's active or inactive text colour
         job.append(&format!("{glyph}  {name}"), 0.0, fmt(egui::Color32::PLACEHOLDER, size));
         if dirty {
@@ -441,17 +533,29 @@ impl TabViewer for State {
         egui::Id::unique(("tab", tab.id()))
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, r: &egui::Response) {
+        if !theme::graphite() {
+            return;
+        }
+        let Some(conn) = tab.conn() else { return };
+        // the open tab wears its connection's colour along the top
+        if self.shown.contains(&tab.id()) {
+            let c = self.conn_color(conn).unwrap_or(theme::pal(self.ctx.global_style().visuals.dark_mode).muted);
+            let top = egui::Rect::from_min_max(r.rect.left_top() + egui::vec2(8.0, 0.0), r.rect.right_top() + egui::vec2(-8.0, 2.0));
+            r.ctx.layer_painter(r.layer_id).with_clip_rect(r.interact_rect).rect_filled(top, 1.0, c);
+        }
+        r.clone().on_hover_text(self.conn_name(conn));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
-        match tab {
-            Tab::Sheet(w) => w.ui(ui, self),
-            Tab::Object(o) => o.ui(ui, self),
-            Tab::Reports(r) => r.ui(ui, self),
-            Tab::Diagram(g) => g.ui(ui, self),
-            Tab::Compare(c) => c.ui(ui, self),
-            Tab::Notebook(n) => n.ui(ui, self),
-            Tab::Git(g) => g.ui(ui, self),
-            Tab::Console(c) => c.ui(ui, self),
-            Tab::Debug(d) => d.ui(ui, self),
+        self.showing.push(tab.id());
+        if theme::graphite() && !matches!(tab, Tab::Sheet(_)) {
+            // a worksheet draws its own two sheets
+            let r = ui.available_rect_before_wrap();
+            theme::sheet(ui, r);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(egui::vec2(2.0, 4.0))), |ui| self.tab_body(ui, tab));
+        } else {
+            self.tab_body(ui, tab);
         }
     }
 
@@ -559,6 +663,11 @@ impl App {
             copy: None,
             tests: None,
             git_pick: None,
+            palette: None,
+            logo: None,
+            inspect: None,
+            shown: Vec::new(),
+            showing: Vec::new(),
             tree_filter: String::new(),
         };
         let win_buttons = theme::window_buttons();
@@ -648,6 +757,24 @@ impl App {
                         None => {
                             let d = self.s.dialect(&conn);
                             self.push_tab(Tab::Object(Box::new(ObjectView::new(conn, obj, d))));
+                        }
+                    }
+                }
+                Action::OpenDdl { conn, obj } => {
+                    let open = self.dock.iter_all_tabs_mut().find_map(|(_, t)| match t {
+                        Tab::Object(o) if o.conn == conn && o.obj == obj => {
+                            o.show_sql();
+                            Some(o.id)
+                        }
+                        _ => None,
+                    });
+                    match open {
+                        Some(id) => self.focus_tab(id),
+                        None => {
+                            let d = self.s.dialect(&conn);
+                            let mut o = ObjectView::new(conn, obj, d);
+                            o.show_sql();
+                            self.push_tab(Tab::Object(Box::new(o)));
                         }
                     }
                 }
@@ -789,6 +916,10 @@ impl App {
         if pressed(Modifiers::COMMAND, Key::Comma) {
             self.s.settings_open = true;
         }
+        let dialog = self.s.confirm.is_some() || self.s.conn_dialog.is_some() || self.s.password_prompt.is_some();
+        if theme::graphite() && !dialog && pressed(Modifiers::COMMAND, Key::K) {
+            self.s.palette = Some(Default::default());
+        }
         if pressed(Modifiers::COMMAND, Key::B) {
             self.s.store.settings.sidebar = !self.s.store.settings.sidebar;
             self.s.store.save_settings();
@@ -829,10 +960,9 @@ impl App {
         }
     }
 
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        // empty parts of the bar move the window; widgets added later win the pointer
+    /// Empty parts of the top bar move the window; widgets added later win the pointer.
+    fn title_drag(&self, ui: &egui::Ui, bar: egui::Rect) {
         let ctx = ui.ctx().clone();
-        let bar = ui.max_rect().expand2(egui::vec2(theme::CHROME_PAD as f32, 5.0));
         let drag = ui.interact(bar, egui::Id::unique("titlebar"), egui::Sense::click_and_drag());
         if drag.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -843,6 +973,97 @@ impl App {
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
         }
+    }
+
+    fn app_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("About Hematite").clicked() {
+            self.s.about_open = true;
+        }
+        if theme::menu_item(ui, "Settings…", "Ctrl+,").clicked() {
+            self.s.settings_open = true;
+        }
+        ui.separator();
+        if theme::menu_item(ui, "Quit", "Ctrl+Q").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        if theme::menu_item(ui, "New worksheet", "Ctrl+N").clicked() {
+            let conn = self.active_sheet().and_then(|w| w.conn.clone());
+            self.s.actions.push(Action::NewSheet { conn, text: String::new(), path: None });
+        }
+        if ui.button("New notebook").clicked() {
+            self.s.actions.push(Action::NewNotebook);
+        }
+        if theme::menu_item(ui, "Open SQL file…", "Ctrl+O").clicked() {
+            self.s.actions.push(Action::OpenFile);
+        }
+        ui.separator();
+        if ui.button("Git…").clicked() {
+            self.s.actions.push(Action::OpenGit);
+        }
+        ui.separator();
+        if ui.button("New connection…").clicked() {
+            self.open_conn_dialog(None);
+        }
+        if ui.button("Import from SQL Developer").clicked() {
+            self.import_sqldeveloper();
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        if theme::menu_toggle(ui, &mut self.s.store.settings.sidebar, "Connections sidebar", "Ctrl+B").changed() {
+            self.s.store.save_settings();
+        }
+        if theme::menu_item(ui, "SQL history", "F8").clicked() {
+            self.s.history_open = true;
+        }
+        ui.separator();
+        let mut theme = self.s.store.settings.theme;
+        theme::radio(ui, &mut theme, ThemePref::System, "Follow system");
+        theme::radio(ui, &mut theme, ThemePref::Light, "Light");
+        theme::radio(ui, &mut theme, ThemePref::Dark, "Dark");
+        if theme != self.s.store.settings.theme {
+            self.s.store.settings.theme = theme;
+            theme::apply(ui.ctx(), &self.s.store.settings);
+            self.s.store.save_settings();
+        }
+        ui.separator();
+        if theme::menu_item(ui, "Larger editor text", "Ctrl++").clicked() {
+            self.s.store.settings.editor_font = (self.s.store.settings.editor_font + 1.0).min(28.0);
+        }
+        if theme::menu_item(ui, "Smaller editor text", "Ctrl+-").clicked() {
+            self.s.store.settings.editor_font = (self.s.store.settings.editor_font - 1.0).max(9.0);
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Keyboard shortcuts").clicked() {
+            self.s.shortcuts_open = true;
+        }
+        if ui.button("Oracle Instant Client…").clicked() {
+            self.s.ic_setup = Some(None);
+        }
+        if ui.button("Check for updates…").clicked() {
+            self.s.settings_open = true;
+            self.s.updater.check_now(ui.ctx());
+        }
+    }
+
+    /// Shown while a newer version is available.
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        if let Some(v) = self.s.updater.available.as_ref().map(|r| r.version.clone()) {
+            let p = theme::of(ui);
+            let b = egui::Button::new(RichText::new(format!("{}  Update to {v}", icon::DOWNLOAD_SIMPLE)).color(p.on_accent)).fill(p.accent);
+            if ui.add(b).on_hover_text("A new version is available: open Settings → Updates").clicked() {
+                self.s.settings_open = true;
+            }
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        self.title_drag(ui, ui.max_rect().expand2(egui::vec2(theme::CHROME_PAD as f32, 5.0)));
         let (left, right) = self.win_buttons.clone();
         egui::MenuBar::new().ui(ui, |ui| {
             // room for the macOS traffic lights, which sit over the top bar
@@ -855,89 +1076,15 @@ impl App {
             }
             let p = theme::of(ui);
             ui.label(RichText::new(icon::DATABASE).color(p.accent).size(16.0));
-            ui.menu_button(RichText::new("Hematite").font(crate::theme::semibold(13.0)).strong(), |ui| {
-                if ui.button("About Hematite").clicked() {
-                    self.s.about_open = true;
-                }
-                if theme::menu_item(ui, "Settings…", "Ctrl+,").clicked() {
-                    self.s.settings_open = true;
-                }
-                ui.separator();
-                if theme::menu_item(ui, "Quit", "Ctrl+Q").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("File", |ui| {
-                if theme::menu_item(ui, "New worksheet", "Ctrl+N").clicked() {
-                    let conn = self.active_sheet().and_then(|w| w.conn.clone());
-                    self.s.actions.push(Action::NewSheet { conn, text: String::new(), path: None });
-                }
-                if ui.button("New notebook").clicked() {
-                    self.s.actions.push(Action::NewNotebook);
-                }
-                if theme::menu_item(ui, "Open SQL file…", "Ctrl+O").clicked() {
-                    self.s.actions.push(Action::OpenFile);
-                }
-                ui.separator();
-                if ui.button("Git…").clicked() {
-                    self.s.actions.push(Action::OpenGit);
-                }
-                ui.separator();
-                if ui.button("New connection…").clicked() {
-                    self.open_conn_dialog(None);
-                }
-                if ui.button("Import from SQL Developer").clicked() {
-                    self.import_sqldeveloper();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                if theme::menu_toggle(ui, &mut self.s.store.settings.sidebar, "Connections sidebar", "Ctrl+B").changed() {
-                    self.s.store.save_settings();
-                }
-                if theme::menu_item(ui, "SQL history", "F8").clicked() {
-                    self.s.history_open = true;
-                }
-                ui.separator();
-                let mut theme = self.s.store.settings.theme;
-                theme::radio(ui, &mut theme, ThemePref::System, "Follow system");
-                theme::radio(ui, &mut theme, ThemePref::Light, "Light");
-                theme::radio(ui, &mut theme, ThemePref::Dark, "Dark");
-                if theme != self.s.store.settings.theme {
-                    self.s.store.settings.theme = theme;
-                    theme::apply(ui.ctx(), &self.s.store.settings);
-                    self.s.store.save_settings();
-                }
-                ui.separator();
-                if theme::menu_item(ui, "Larger editor text", "Ctrl++").clicked() {
-                    self.s.store.settings.editor_font = (self.s.store.settings.editor_font + 1.0).min(28.0);
-                }
-                if theme::menu_item(ui, "Smaller editor text", "Ctrl+-").clicked() {
-                    self.s.store.settings.editor_font = (self.s.store.settings.editor_font - 1.0).max(9.0);
-                }
-            });
-            ui.menu_button("Help", |ui| {
-                if ui.button("Keyboard shortcuts").clicked() {
-                    self.s.shortcuts_open = true;
-                }
-                if ui.button("Oracle Instant Client…").clicked() {
-                    self.s.ic_setup = Some(None);
-                }
-                if ui.button("Check for updates…").clicked() {
-                    self.s.settings_open = true;
-                    self.s.updater.check_now(ui.ctx());
-                }
-            });
+            ui.menu_button(RichText::new("Hematite").font(crate::theme::semibold(13.0)).strong(), |ui| self.app_menu(ui));
+            ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("View", |ui| self.view_menu(ui));
+            ui.menu_button("Help", |ui| self.help_menu(ui));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let right: Vec<_> = right.iter().rev().copied().collect();
                 self.window_buttons(ui, &right);
-                if let Some(v) = self.s.updater.available.as_ref().map(|r| r.version.clone()) {
-                    let p = theme::of(ui);
-                    let b = egui::Button::new(RichText::new(format!("{}  Update to {v}", icon::DOWNLOAD_SIMPLE)).color(p.on_accent)).fill(p.accent);
-                    if ui.add(b).on_hover_text("A new version is available: open Settings → Updates").clicked() {
-                        self.s.settings_open = true;
-                    }
-                }
+                self.update_button(ui);
             });
         });
     }
@@ -1017,24 +1164,29 @@ impl App {
         self.s.conn_dialog = Some(ConnDialog { cfg, password, is_new, test: None, result: None, wallet_pick: None, aliases: Default::default() });
     }
 
+    /// The "more" button over the connections.
+    fn conns_menu(&mut self, ui: &mut egui::Ui) {
+        let more = ui.add(egui::Button::new(icon::DOTS_THREE).frame_when_inactive(false)).on_hover_text("More");
+        egui::Popup::menu(&more).show(|ui| {
+            if ui.button("Import from SQL Developer").clicked() {
+                self.import_sqldeveloper();
+            }
+            if ui.button("Disconnect all").clicked() {
+                let ids: Vec<String> = self.s.conns.keys().cloned().collect();
+                for id in ids {
+                    self.s.request_disconnect(&id);
+                }
+            }
+        });
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = theme::of(ui);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new("Connections").font(crate::theme::semibold(13.0)).strong().color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = ui.add(egui::Button::new(icon::DOTS_THREE).frame_when_inactive(false)).on_hover_text("More");
-                egui::Popup::menu(&more).show(|ui| {
-                    if ui.button("Import from SQL Developer").clicked() {
-                        self.import_sqldeveloper();
-                    }
-                    if ui.button("Disconnect all").clicked() {
-                        let ids: Vec<String> = self.s.conns.keys().cloned().collect();
-                        for id in ids {
-                            self.s.request_disconnect(&id);
-                        }
-                    }
-                });
+                self.conns_menu(ui);
                 if ui.add(egui::Button::new(icon::PLUS).frame_when_inactive(false)).on_hover_text("New connection").clicked() {
                     self.open_conn_dialog(None);
                 }
@@ -1048,6 +1200,12 @@ impl App {
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(8.0);
+        self.conn_tree(ui);
+    }
+
+    /// The tree of connections, or what to do while there are none.
+    fn conn_tree(&mut self, ui: &mut egui::Ui) {
+        let p = theme::of(ui);
         if self.s.store.conns.is_empty() {
             ui.add_space(12.0);
             ui.label(RichText::new("No connections yet.").color(p.muted));
@@ -1120,6 +1278,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.conn_dialog_ui(ctx);
+        self.palette_ui(ctx);
         if let Some(mut dlg) = self.s.import.take()
             && dlg.ui(ctx, &mut self.s)
         {
@@ -1362,6 +1521,16 @@ impl App {
                     }
                 });
                 ui.end_row();
+                if theme::graphite() {
+                    ui.label("Environment");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut d.cfg.env, None, "None");
+                        for e in Env::ALL {
+                            ui.selectable_value(&mut d.cfg.env, Some(e), e.label());
+                        }
+                    });
+                    ui.end_row();
+                }
             });
             if dialect != d.cfg.dialect() {
                 let defaults = ConnConfig::new(dialect);
@@ -1624,6 +1793,14 @@ impl App {
             ui.add_space(6.0);
             let st = &mut self.s.store.settings;
             egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("Design");
+                let name = if st.design == Design::Graphite { "Graphite" } else { "Original" };
+                egui::ComboBox::from_id_salt("design").selected_text(name).width(220.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut st.design, Design::Original, "Original");
+                    ui.selectable_value(&mut st.design, Design::Graphite, "Graphite");
+                    ui.add_enabled(false, egui::Button::selectable(false, "New design (coming in 0.4.0)"));
+                });
+                ui.end_row();
                 ui.label("Rows per fetch");
                 ui.add(egui::DragValue::new(&mut st.fetch_size).range(10..=10_000));
                 ui.end_row();
@@ -1715,18 +1892,29 @@ impl App {
                 ui.label(RichText::new(up.kind.how()).color(p.muted));
             }
         });
-        if self.s.store.settings != before {
-            let s = &self.s.store.settings;
-            if (&s.ui_font, &s.mono_font) != (&before.ui_font, &before.mono_font) {
-                theme::install_fonts(ctx, s);
-            }
-            // the model holds about 2 GB while it runs
-            if !(s.ai && s.ai_complete) {
-                crate::ghost::stop();
-            }
-            self.s.store.save_settings();
-        }
+        self.settings_changed(ctx, &before);
         self.s.settings_open = open;
+    }
+
+    /// Put changed settings into effect and save them.
+    fn settings_changed(&mut self, ctx: &egui::Context, before: &store::Settings) {
+        let s = &self.s.store.settings;
+        if s == before {
+            return;
+        }
+        if s.design != before.design {
+            theme::apply(ctx, s);
+            self.s.palette = None;
+        }
+        // each design has its own weight of the icon font
+        if (&s.ui_font, &s.mono_font, s.design) != (&before.ui_font, &before.mono_font, before.design) {
+            theme::install_fonts(ctx, s);
+        }
+        // the model holds about 2 GB while it runs
+        if !(s.ai && s.ai_complete) {
+            crate::ghost::stop();
+        }
+        self.s.store.save_settings();
     }
 
     fn shortcuts_ui(&mut self, ctx: &egui::Context) {
@@ -1780,6 +1968,7 @@ impl App {
                         ("Ctrl+B", "Show or hide the sidebar"),
                         ("Ctrl+Plus", "Larger editor text"),
                         ("Ctrl+Minus", "Smaller editor text"),
+                        ("Ctrl+K", "Find anything (Graphite design)"),
                         ("Ctrl+,", "Settings"),
                         ("Ctrl+Q", "Quit"),
                     ],
@@ -1997,6 +2186,39 @@ impl App {
         });
     }
 
+    fn original_shell(&mut self, ui: &mut egui::Ui) {
+        let chrome = |ui: &egui::Ui, m: egui::Margin| egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(m);
+        let pad = theme::CHROME_PAD;
+        let menu_frame = chrome(ui, egui::Margin { left: pad, right: pad - 4, top: 5, bottom: 5 });
+        egui::Panel::top("menu").frame(menu_frame).show(ui, |ui| self.menu_bar(ui));
+        let status_frame = chrome(ui, egui::Margin::symmetric(pad, 5));
+        egui::Panel::bottom("status").frame(status_frame).show(ui, |ui| self.status_bar(ui));
+        if self.s.store.settings.sidebar {
+            let side_frame = chrome(ui, egui::Margin { left: 8, right: 8, top: 8, bottom: 8 });
+            egui::Panel::left("sidebar")
+                .resizable(true)
+                .default_size(270.0)
+                .size_range(180.0..=520.0)
+                .frame(side_frame)
+                .show(ui, |ui| self.sidebar(ui));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().window_fill)).show(ui, |ui| self.dock_ui(ui));
+    }
+
+    /// The tabs, or what to do while none is open.
+    fn dock_ui(&mut self, ui: &mut egui::Ui) {
+        if self.dock.iter_all_tabs().next().is_none() {
+            self.empty_state(ui);
+            return;
+        }
+        let style = theme::dock_style(ui);
+        DockArea::new(&mut self.dock)
+            .style(style)
+            .show_leaf_collapse_buttons(false)
+            .show_leaf_close_all_buttons(false)
+            .show_inside(ui, &mut self.s);
+    }
+
     /// Ask before quitting with uncommitted changes; quit once they are ended.
     fn guard_close(&mut self, ctx: &egui::Context) {
         if let Some(tasks) = self.quitting.as_mut() {
@@ -2096,33 +2318,12 @@ impl eframe::App for App {
             .collect();
         self.s.conns.retain(|id, _| !id.contains('#') || used.contains(id));
 
-        let chrome = |ui: &egui::Ui, m: egui::Margin| egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(m);
-        let pad = theme::CHROME_PAD;
-        let menu_frame = chrome(ui, egui::Margin { left: pad, right: pad - 4, top: 5, bottom: 5 });
-        egui::Panel::top("menu").frame(menu_frame).show(ui, |ui| self.menu_bar(ui));
-        let status_frame = chrome(ui, egui::Margin::symmetric(pad, 5));
-        egui::Panel::bottom("status").frame(status_frame).show(ui, |ui| self.status_bar(ui));
-        if self.s.store.settings.sidebar {
-            let side_frame = chrome(ui, egui::Margin { left: 8, right: 8, top: 8, bottom: 8 });
-            egui::Panel::left("sidebar")
-                .resizable(true)
-                .default_size(270.0)
-                .size_range(180.0..=520.0)
-                .frame(side_frame)
-                .show(ui, |ui| self.sidebar(ui));
+        if theme::graphite() {
+            self.graphite_shell(ui);
+        } else {
+            self.original_shell(ui);
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(ui.visuals().window_fill)).show(ui, |ui| {
-            if self.dock.iter_all_tabs().next().is_none() {
-                self.empty_state(ui);
-                return;
-            }
-            let style = theme::dock_style(ui);
-            DockArea::new(&mut self.dock)
-                .style(style)
-                .show_leaf_collapse_buttons(false)
-                .show_leaf_close_all_buttons(false)
-                .show_inside(ui, &mut self.s);
-        });
+        self.s.shown = std::mem::take(&mut self.s.showing);
         self.window_frame(ui);
         self.guard_close(&ctx);
         self.handle_actions();
