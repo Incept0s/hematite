@@ -3,7 +3,7 @@
 
 use crate::app::{Action, State, ToastKind, next_id};
 use crate::db::{Cell, Db, InfoTab, ObjKind, ObjRef, Outcome, R, Table, Task};
-use crate::editor::{CompItem, CompKind, CompRequest, Completion, Editor};
+use crate::editor::{CompItem, CompKind, CompRequest, Completion, Editor, Mark, MarkState};
 use crate::grid::{self, ExportDlg, Grid};
 use crate::sql::{self, Dialect, Tok};
 use crate::store::HistoryItem;
@@ -47,6 +47,21 @@ struct Run {
     started: Instant,
     done: usize,
     errors: usize,
+    /// Graphite: the results on screen are from before this run, the first new rows replace them.
+    stale: bool,
+}
+
+/// What became of a statement that ran from this sheet; kept while its text stays the same.
+struct Note {
+    conn: String,
+    sql: String,
+    start: usize,
+    text: String,
+    ok: bool,
+    /// Bytes in `sql` the error points at.
+    error: std::ops::Range<usize>,
+    /// The transaction (index in `Live::tx_ends`) its changes belong to.
+    tx: Option<usize>,
 }
 
 struct ResultTab {
@@ -109,6 +124,9 @@ pub struct Worksheet {
     ghost_failed: bool,
     /// The ghost text shown came from the GROUP BY rule, not the model.
     ghost_rule: bool,
+    notes: Vec<Note>,
+    /// Cursor and text length `editor.stmt_lines` was worked out for.
+    stmt_at: Option<(usize, usize)>,
 }
 
 static SHEET_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -379,6 +397,8 @@ impl Worksheet {
             last_edit: None,
             ghost_failed: false,
             ghost_rule: false,
+            notes: Vec::new(),
+            stmt_at: None,
         }
     }
 
@@ -424,7 +444,12 @@ impl Worksheet {
         }
         let queue: VecDeque<Item> =
             stmts.iter().map(|s| Item { sql: s.text(&self.editor.text).to_string(), start: s.start, binds: None }).collect();
-        if !script {
+        if theme::graphite() {
+            // the rows stay until new ones come, but this run takes the cursor they page through
+            for rt in self.results.iter_mut().filter(|rt| rt.grid.more) {
+                (rt.grid.more, rt.grid.cut) = (false, true);
+            }
+        } else if !script {
             self.results.clear();
             self.active_result = 0;
         }
@@ -441,6 +466,7 @@ impl Worksheet {
             started: Instant::now(),
             done: 0,
             errors: 0,
+            stale: !script,
         });
         self.last = "Running…".into();
     }
@@ -527,6 +553,16 @@ impl Worksheet {
         }
         let ok = step.outcome.is_ok();
         let edit = step.edit.clone();
+        // rows the statement changed; not known for PL/SQL and DDL
+        let changed = match &step.outcome {
+            Ok(Outcome::Count { n, .. }) => Some(*n),
+            Ok(Outcome::Rows { .. }) => Some(0),
+            _ => None,
+        };
+        let tx = tx_effect(&item.sql, d, st.conns.get(&conn).is_some_and(|l| l.autocommit));
+        let mut note = self.note(&conn, &item, &step);
+        // Graphite shows short messages beside the statement, so the rows may stay on screen
+        let stay = theme::graphite() && !script && !self.results.is_empty();
         st.store.add_history(HistoryItem {
             at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             conn: st.conn_name(&conn),
@@ -552,6 +588,10 @@ impl Worksheet {
                 } else {
                     let first = item.sql.lines().next().unwrap_or("").to_string();
                     let mut grid = Grid::new(table, more, tag);
+                    grid.bars = true;
+                    if self.run.as_mut().is_some_and(|r| std::mem::take(&mut r.stale)) {
+                        self.results.clear();
+                    }
                     if edit.is_some() {
                         grid.hidden = 1;
                         grid.edits = Some(Default::default());
@@ -566,7 +606,7 @@ impl Worksheet {
                 let msg = sql::rows_message(n, verb);
                 self.script.push_str(&format!("{msg}\n\n"));
                 self.last = format!("{msg} {} ms", step.ms);
-                if !script {
+                if !script && !stay {
                     self.pane = Pane::Script;
                 }
             }
@@ -574,7 +614,7 @@ impl Worksheet {
                 if !msg.is_empty() {
                     self.script.push_str(&format!("{msg}\n\n"));
                 }
-                if !script {
+                if !script && !(stay && msg.lines().count() < 2) {
                     self.pane = Pane::Script;
                 }
                 self.last = format!("{} {} ms", msg.lines().next().unwrap_or(""), step.ms);
@@ -597,19 +637,139 @@ impl Worksheet {
                     self.editor.error_lines.push((line - 1, first_line(&e.msg)));
                 }
                 self.script.push_str(&format!("Error report -\n{}\n\n", e.msg));
-                self.pane = Pane::Script;
+                if !stay {
+                    self.pane = Pane::Script;
+                }
                 self.last = e.msg.lines().next().unwrap_or("").to_string();
             }
         }
         if ok && let Some(live) = st.conns.get_mut(&conn) {
-            if let Some(pending) = tx_effect(&item.sql, d, live.autocommit) {
-                live.tx_pending = pending;
+            let word = sql::leading_words(&item.sql, d, 1).into_iter().next().unwrap_or_default();
+            match tx {
+                Some(true) => live.tx_add(changed),
+                Some(false) => live.tx_end(!matches!(word.as_str(), "ROLLBACK" | "ABORT")),
+                None => {}
+            }
+            if tx == Some(true) && changed.is_some_and(|n| n > 0) && let Some(n) = note.as_mut() {
+                n.tx = Some(live.tx_ends.len());
             }
             if sql::leading_words(&item.sql, d, 1).first().is_some_and(|w| matches!(w.as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME")) {
                 live.tree.invalidate();
                 live.names = None;
                 live.columns.clear();
             }
+        }
+        if let Some(n) = note {
+            let range = |n: &Note| n.start..n.start + n.sql.len();
+            self.notes.retain(|o| range(o).end <= n.start || range(&n).end <= o.start);
+            self.notes.push(n);
+            self.notes.sort_by_key(|n| n.start);
+        }
+    }
+
+    /// The note beside a statement that just ran, unless the text changed meanwhile.
+    fn note(&self, conn: &str, item: &Item, step: &Step) -> Option<Note> {
+        if self.editor.text.get(item.start..item.start + item.sql.len()) != Some(&item.sql) {
+            return None;
+        }
+        let mut error = 0..0;
+        let text = match &step.outcome {
+            Ok(Outcome::Rows { table, more, .. }) => {
+                let (n, first) = (table.rows.len(), if *more { "first " } else { "" });
+                format!("{first}{n} row{} in {} ms", if n == 1 { "" } else { "s" }, step.ms)
+            }
+            Ok(Outcome::Count { n, verb }) => sql::rows_message(*n, verb).trim_end_matches('.').to_string(),
+            Ok(Outcome::Done(msg)) if msg.trim().is_empty() => "Done".into(),
+            Ok(Outcome::Done(msg)) => first_line(msg).trim_end_matches('.').to_string(),
+            Err(e) => {
+                if let Some(off) = e.offset {
+                    error = word_at(&item.sql, off);
+                }
+                first_line(&e.msg)
+            }
+        };
+        Some(Note { conn: conn.to_string(), sql: item.sql.clone(), start: item.start, text, ok: step.outcome.is_ok(), error, tx: None })
+    }
+
+    /// After an edit: notes move with their statement and go when it changed.
+    fn move_notes(&mut self, d: Dialect, old_len: usize) {
+        let text = &self.editor.text;
+        let stmts = sql::split(text, d);
+        self.notes.retain_mut(|n| {
+            // text went in or out either after the statement or before it
+            let moved = (n.start + text.len()).checked_sub(old_len);
+            let at = [Some(n.start), moved].into_iter().flatten().find(|&at| stmts.iter().any(|s| s.start == at && s.text(text) == n.sql));
+            n.start = at.unwrap_or(n.start);
+            at.is_some()
+        });
+    }
+
+    fn marks(&self, st: &State) -> Vec<Mark> {
+        let text = &self.editor.text;
+        let (mut line, mut pos) = (0, 0);
+        // notes are in text order, so one pass counts all the lines
+        let mut line_of = |b: usize| {
+            line += text.get(pos..b).map_or(0, |t| t.matches('\n').count());
+            pos = pos.max(b);
+            line
+        };
+        self.notes
+            .iter()
+            .map(|n| {
+                let first = line_of(n.start);
+                let error = (!n.ok).then(|| (line_of(n.start + n.error.start), n.start + n.error.start..n.start + n.error.end));
+                let last = line_of(n.start + n.sql.len());
+                let ended = n.tx.and_then(|i| st.conns.get(&n.conn).map(|l| l.tx_ends.get(i).copied()));
+                let (state, what) = match ended {
+                    _ if !n.ok => (MarkState::Failed, ""),
+                    Some(None) => (MarkState::Open, ", not committed"),
+                    Some(Some(true)) => (MarkState::Done, ", committed"),
+                    Some(Some(false)) => (MarkState::RolledBack, ", rolled back"),
+                    None => (MarkState::Done, ""),
+                };
+                Mark { lines: (first, last), text: format!("{}{what}", n.text), state, error }
+            })
+            .collect()
+    }
+
+    /// The lines of the statement at the cursor, worked out again when either moved.
+    fn mark_statement(&mut self, d: Dialect, ctx: &egui::Context) {
+        let key = (self.editor.cursor_byte(), self.editor.text.len());
+        if self.stmt_at == Some(key) {
+            return;
+        }
+        self.stmt_at = Some(key);
+        let text = &self.editor.text;
+        let line = |b: usize| text[..b].matches('\n').count();
+        let lines = sql::statement_at(&sql::split(text, d), key.0).map(|s| (line(s.start), line(s.end)));
+        if self.editor.stmt_lines != lines {
+            self.editor.stmt_lines = lines;
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// Switch between the connection's shared session and one of this sheet's own.
+    pub fn toggle_own_session(&mut self, st: &mut State) {
+        let Some(c) = self.conn.clone() else { return };
+        let next = if c.contains('#') { crate::store::base_id(&c).to_string() } else { format!("{c}#ws{}", self.id) };
+        // open results page through the old session's cursors
+        self.results.clear();
+        st.connect(&next);
+        self.conn = Some(next);
+    }
+
+    fn set_autocommit(&mut self, st: &mut State, on: bool) {
+        let Some(live) = self.conn.as_deref().and_then(|c| st.conns.get_mut(c)) else { return };
+        live.autocommit = on;
+        if let Some(s) = &live.main {
+            s.run(&st.ctx, move |db| {
+                db.set_autocommit(on);
+                Ok(())
+            });
         }
     }
 
@@ -872,7 +1032,7 @@ impl Worksheet {
                         let conn = self.conn.clone().unwrap_or_default();
                         let autocommit = st.conns.get(&conn).is_some_and(|l| l.autocommit);
                         if !autocommit {
-                            st.live(&conn).tx_pending = true;
+                            st.live(&conn).tx_add(Some(msgs.len() as u64));
                         }
                         let note = if autocommit { "" } else { " Commit to make them permanent." };
                         st.toast(format!("{} change(s) saved.{note}", msgs.len()), ToastKind::Info);
@@ -913,7 +1073,7 @@ impl Worksheet {
             self.results.clear();
             self.active_result = 0;
             let queue = VecDeque::from([Item { sql, start, binds: None }]);
-            self.run = Some(Run { conn, queue, current: None, script: false, started: Instant::now(), done: 0, errors: 0 });
+            self.run = Some(Run { conn, queue, current: None, script: false, started: Instant::now(), done: 0, errors: 0, stale: false });
         }
         if let Some((start, t)) = self.plan_task.as_mut()
             && let Some(r) = t.poll()
@@ -958,6 +1118,161 @@ impl Worksheet {
         }
     }
 
+    /// The toolbar's "more" menu; `runs` adds running and transactions, for where
+    /// they are not all on the toolbar. Returns a changed Auto-commit.
+    fn more_menu(&mut self, ui: &mut egui::Ui, st: &mut State, runs: bool) -> Option<bool> {
+        let item = |ui: &mut egui::Ui, on: bool, text: &str, key: &str| ui.add_enabled_ui(on, |ui| theme::menu_item(ui, text, key)).inner.clicked();
+        let running = self.run.is_some();
+        let connected = self.conn.as_deref().is_some_and(|c| st.main(c).is_some());
+        let ac = self.conn.as_deref().and_then(|c| st.conns.get(c)).map(|l| l.autocommit);
+        let mut autocommit = None;
+        if runs {
+            if item(ui, !running, "Run as script", "F5") {
+                self.start_run(st, true);
+            }
+            if item(ui, !running, "Explain plan", "F10") {
+                self.explain(st, false);
+            }
+            if item(ui, !running, "Autotrace", "F6") {
+                self.explain(st, true);
+            }
+            ui.separator();
+            if item(ui, connected, "Commit", "F11") {
+                self.end_tx(st, true);
+            }
+            if item(ui, connected, "Roll back", "F12") {
+                self.end_tx(st, false);
+            }
+            ui.separator();
+        }
+        if let Some(mut ac) = ac {
+            if theme::menu_toggle(ui, &mut ac, "Auto-commit", "").changed() {
+                autocommit = Some(ac);
+            }
+            ui.separator();
+        }
+        if item(ui, true, "Format SQL", "Ctrl+Shift+F") {
+            self.format_sql(st);
+        }
+        if item(ui, true, "Find and replace", "Ctrl+F") {
+            self.editor.open_find(false);
+        }
+        if item(ui, true, "Save", "Ctrl+S") {
+            self.save(st, false);
+        }
+        if item(ui, true, "Open file…", "Ctrl+O") {
+            st.actions.push(Action::OpenFile);
+        }
+        ui.separator();
+        let d = self.dialect(st);
+        ui.menu_button("Snippets", |ui| {
+            crate::snippets::menu(ui, d, |sql| {
+                self.editor.insert_at_cursor(sql);
+                self.editor.focus();
+            })
+        });
+        autocommit
+    }
+
+    /// The toolbar of the Graphite design: the connection sits in the top bar, the open
+    /// transaction at the right edge with both ways out in words.
+    fn toolbar_graphite(&mut self, ui: &mut egui::Ui, st: &mut State) {
+        let p = theme::of(ui);
+        let tone = theme::tone(ui.visuals().dark_mode);
+        let running = self.run.is_some();
+        let live = self.conn.as_deref().and_then(|c| st.conns.get(c));
+        let connected = live.is_some_and(|l| l.main.is_some());
+        let pending = live.filter(|l| l.tx_pending).map(|l| l.tx_label());
+        let connecting = self.conn.as_deref().is_some_and(|c| st.is_connecting(c));
+
+        // measured in the interface font: labels, icons only, or everything in the menu
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let w = |t: &str| ui.painter().layout_no_wrap(t.into(), font.clone(), p.muted).size().x;
+        let tx_w = pending.as_deref().map_or(0.0, |t| w(t) + w("Roll back") + w("Commit") + 110.0);
+        let fixed = 180.0 + if running { 150.0 } else { 0.0 } + if connected { 0.0 } else { 90.0 };
+        let (labels, icons) = (["Script", "Explain", "Format"].map(|t| w(t) + 48.0).iter().sum::<f32>(), 3.0 * 40.0);
+        let avail = ui.available_width();
+        let level = [labels + tx_w, icons + tx_w, icons + tx_w.min(90.0)].iter().position(|need| fixed + need <= avail).unwrap_or(3);
+
+        let mut autocommit = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().interact_size.y = 30.0;
+            let run = (
+                RichText::new(format!("{}  Run", icon::PLAY)).font(theme::semibold(13.0)).color(p.on_accent),
+                RichText::new(theme::keys("Ctrl") + " ↵").size(11.5).color(p.on_accent.gamma_multiply(0.75)),
+            );
+            let run = egui::Button::new(run).fill(p.accent).stroke(egui::Stroke::NONE).corner_radius(7.0).gap(10.0);
+            if ui.add_enabled(!running, run).on_hover_text("Run statement at cursor or selection (Ctrl+Enter)").clicked() {
+                self.start_run(st, false);
+            }
+            if running {
+                if ui.button(format!("{}  Cancel", icon::STOP)).on_hover_text("Interrupt the running statement").clicked() {
+                    self.cancel(st);
+                }
+                ui.spinner();
+                if let Some(r) = &self.run {
+                    ui.label(RichText::new(format!("{:.1} s", r.started.elapsed().as_secs_f32())).color(p.muted));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            ui.add_space(4.0);
+            let tool = |ui: &mut egui::Ui, on: bool, glyph: &str, text: &str, tip: &str| {
+                let label = if level == 0 { format!("{glyph}  {text}") } else { glyph.to_string() };
+                ui.add_enabled(on, egui::Button::new(label).frame_when_inactive(false)).on_hover_text(tip).clicked()
+            };
+            if level < 3 {
+                if tool(ui, !running, icon::FAST_FORWARD, "Script", "Run as script (F5)") {
+                    self.start_run(st, true);
+                }
+                if tool(ui, !running, icon::TREE_STRUCTURE, "Explain", "Explain plan (F10)") {
+                    self.explain(st, false);
+                }
+                if tool(ui, true, icon::TEXT_ALIGN_LEFT, "Format", "Format SQL (Ctrl+Shift+F)") {
+                    self.format_sql(st);
+                }
+            }
+            ui.scope(|ui| {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                ui.menu_button(icon::DOTS_THREE, |ui| autocommit = self.more_menu(ui, st, true)).response.on_hover_text("More");
+            });
+            if connecting {
+                ui.spinner();
+            } else if !connected && let Some(c) = self.conn.as_deref() && ui.button(format!("{}  Connect", icon::PLUG)).clicked() {
+                st.connect(c);
+            }
+            let Some(pending) = pending else { return };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = |glyph: &str, text: &str, fg: egui::Color32, bg: egui::Color32| {
+                    let text = if level < 2 { text } else { glyph };
+                    egui::Button::new(RichText::new(text).font(theme::semibold(12.5)).color(fg)).fill(bg).stroke(egui::Stroke::NONE).corner_radius(7.0)
+                };
+                if ui.add(button(icon::CHECK, "Commit", p.warn, p.warn.gamma_multiply(0.16))).on_hover_text("Commit (F11)").clicked() {
+                    self.end_tx(st, true);
+                }
+                if ui.add(button(icon::ARROW_COUNTER_CLOCKWISE, "Roll back", tone.text, tone.raised)).on_hover_text("Roll back (F12)").clicked() {
+                    self.end_tx(st, false);
+                }
+                ui.add_space(4.0);
+                let text = RichText::new(if level < 2 { format!("●  {pending}") } else { "●".into() }).color(p.warn);
+                ui.label(text).on_hover_text(pending);
+            });
+        });
+        if let Some(ac) = autocommit {
+            self.set_autocommit(st, ac);
+        }
+    }
+
+    fn cancel(&mut self, st: &State) {
+        if let Some(run) = self.run.as_mut() {
+            run.queue.clear();
+            if let Some(s) = st.main(&run.conn) {
+                s.cancel();
+            }
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, st: &mut State) {
         let p = theme::of(ui);
         let running = self.run.is_some();
@@ -968,7 +1283,6 @@ impl Worksheet {
         let compact = level >= 1;
         const COMBO_W: [f32; 2] = [200.0, 150.0];
         let label = |glyph: &str, text: &str| if compact { glyph.to_string() } else { format!("{glyph}  {text}") };
-        let item = |ui: &mut egui::Ui, on: bool, text: &str, key: &str| ui.add_enabled_ui(on, |ui| theme::menu_item(ui, text, key)).inner.clicked();
         let mut autocommit = None;
         let mut connect_shown = false;
         // widths of what the denser levels hide, measured while it is shown
@@ -996,11 +1310,7 @@ impl Worksheet {
                     "Own session: run this worksheet in a separate database session, with its own transaction (unshared worksheet)"
                 };
                 if ui.add_enabled(!running && !pending, toggle).on_hover_text(tip).clicked() {
-                    let next = if own { crate::store::base_id(&c).to_string() } else { format!("{c}#ws{}", self.id) };
-                    // open results page through the old session's cursors
-                    self.results.clear();
-                    st.connect(&next);
-                    self.conn = Some(next);
+                    self.toggle_own_session(st);
                 }
             }
             let connected = self.conn.as_deref().is_some_and(|c| st.main(c).is_some());
@@ -1038,12 +1348,7 @@ impl Worksheet {
             }
             if running {
                 if ui.button(format!("{}  Cancel", icon::STOP)).on_hover_text("Interrupt the running statement").clicked() {
-                    if let Some(run) = self.run.as_mut() {
-                        run.queue.clear();
-                        if let Some(s) = st.main(&run.conn) {
-                            s.cancel();
-                        }
-                    }
+                    self.cancel(st);
                 }
                 ui.spinner();
                 if let Some(r) = &self.run {
@@ -1089,53 +1394,7 @@ impl Worksheet {
                 tail_w = ui.cursor().min.x - x;
             } else {
                 ui.separator();
-                ui.menu_button(icon::DOTS_THREE, |ui| {
-                    if level >= 3 {
-                        if item(ui, !running, "Run as script", "F5") {
-                            self.start_run(st, true);
-                        }
-                        if item(ui, !running, "Explain plan", "F10") {
-                            self.explain(st, false);
-                        }
-                        if item(ui, !running, "Autotrace", "F6") {
-                            self.explain(st, true);
-                        }
-                        ui.separator();
-                        if item(ui, connected, "Commit", "F11") {
-                            self.end_tx(st, true);
-                        }
-                        if item(ui, connected, "Roll back", "F12") {
-                            self.end_tx(st, false);
-                        }
-                        ui.separator();
-                    }
-                    if let Some(mut ac) = ac {
-                        if theme::menu_toggle(ui, &mut ac, "Auto-commit", "").changed() {
-                            autocommit = Some(ac);
-                        }
-                        ui.separator();
-                    }
-                    if item(ui, true, "Format SQL", "Ctrl+Shift+F") {
-                        self.format_sql(st);
-                    }
-                    if item(ui, true, "Find and replace", "Ctrl+F") {
-                        self.editor.open_find(false);
-                    }
-                    if item(ui, true, "Save", "Ctrl+S") {
-                        self.save(st, false);
-                    }
-                    if item(ui, true, "Open file…", "Ctrl+O") {
-                        st.actions.push(Action::OpenFile);
-                    }
-                    ui.separator();
-                    let d = self.dialect(st);
-                    ui.menu_button("Snippets", |ui| {
-                        crate::snippets::menu(ui, d, |sql| {
-                            self.editor.insert_at_cursor(sql);
-                            self.editor.focus();
-                        })
-                    });
-                })
+                ui.menu_button(icon::DOTS_THREE, |ui| autocommit = self.more_menu(ui, st, level >= 3))
                 .response
                 .on_hover_text("More");
                 more_w = ui.cursor().min.x - x;
@@ -1143,16 +1402,8 @@ impl Worksheet {
             // what the buttons took (the row's own rect always spans the whole width)
             ui.cursor().min.x - ui.max_rect().min.x - ui.spacing().item_spacing.x
         });
-        if let Some(ac) = autocommit
-            && let Some(live) = self.conn.as_deref().and_then(|c| st.conns.get_mut(c))
-        {
-            live.autocommit = ac;
-            if let Some(s) = &live.main {
-                s.run(&st.ctx, move |db| {
-                    db.set_autocommit(ac);
-                    Ok(())
-                });
-            }
+        if let Some(ac) = autocommit {
+            self.set_autocommit(st, ac);
         }
         (self.toolbar_mid_w, self.toolbar_tail_w, self.toolbar_more_w) = (mid_w, tail_w, more_w);
         let w = bar.inner;
@@ -1183,16 +1434,38 @@ impl Worksheet {
         let p = theme::of(ui);
         let null = st.store.settings.null_text.clone();
         let font = st.store.settings.editor_font;
+        let graphite = theme::graphite();
+        let sheet = ui.max_rect();
         ui.horizontal(|ui| {
             let n = self.results.len();
-            let label = if n > 1 { format!("{}  Results ({n})", icon::TABLE) } else { format!("{}  Results", icon::TABLE) };
-            ui.selectable_value(&mut self.pane, Pane::Results, label);
-            ui.selectable_value(&mut self.pane, Pane::Script, format!("{}  Script Output", icon::TERMINAL_WINDOW));
-            let out_label = if self.output_unread { format!("{}  Output •", icon::CHAT_TEXT) } else { format!("{}  Output", icon::CHAT_TEXT) };
-            if ui.selectable_value(&mut self.pane, Pane::Output, out_label).on_hover_text("DBMS_OUTPUT and server notices").clicked() {
+            let pane = self.pane;
+            let tab = |ui: &mut egui::Ui, this: Pane, glyph: &str, text: &str| {
+                if graphite { theme::text_tab(ui, pane == this, text) } else { ui.selectable_label(pane == this, format!("{glyph}  {text}")) }
+            };
+            let unread = if self.output_unread { "Output •" } else { "Output" };
+            let results = if n > 1 { format!("Results ({n})") } else { "Results".to_string() };
+            if graphite {
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
+            if tab(ui, Pane::Results, icon::TABLE, &results).clicked() {
+                self.pane = Pane::Results;
+            }
+            if tab(ui, Pane::Script, icon::TERMINAL_WINDOW, if graphite { "Script" } else { "Script Output" }).clicked() {
+                self.pane = Pane::Script;
+            }
+            if tab(ui, Pane::Output, icon::CHAT_TEXT, unread).on_hover_text("DBMS_OUTPUT and server notices").clicked() {
+                self.pane = Pane::Output;
                 self.output_unread = false;
             }
-            ui.selectable_value(&mut self.pane, Pane::Plan, format!("{}  Explain Plan", icon::TREE_STRUCTURE));
+            if tab(ui, Pane::Plan, icon::TREE_STRUCTURE, if graphite { "Plan" } else { "Explain Plan" }).clicked() {
+                self.pane = Pane::Plan;
+            }
+            // with room to spare, the buttons say what they do
+            let words = graphite && ui.available_width() > 560.0;
+            let tool = |glyph: &str, text: &str| {
+                let b = egui::Button::new(if words { format!("{glyph}  {text}") } else { glyph.to_string() });
+                if graphite { b.frame_when_inactive(false) } else { b }
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.pane {
                 Pane::Results => {
                     if let Some(rt) = self.results.get_mut(self.active_result) {
@@ -1213,10 +1486,10 @@ impl Worksheet {
                         if rt.save.is_some() {
                             ui.spinner();
                         }
-                        if ui.button(icon::EXPORT).on_hover_text("Export").clicked() {
+                        if ui.add(tool(icon::EXPORT, "Export")).on_hover_text("Export").clicked() {
                             self.export = Some((self.active_result, ExportDlg::default()));
                         }
-                        if ui.add(egui::Button::new(icon::CHART_BAR).selected(rt.chart.is_some())).on_hover_text("Chart: first column as labels, numeric columns as series").clicked() {
+                        if ui.add(tool(icon::CHART_BAR, "Chart").selected(rt.chart.is_some())).on_hover_text("Chart: first column as labels, numeric columns as series").clicked() {
                             rt.chart = if rt.chart.is_some() { None } else { Some(Default::default()) };
                         }
                         if let Some(kind) = rt.chart.as_mut() {
@@ -1235,7 +1508,9 @@ impl Worksheet {
                         if rt.fetch.is_some() {
                             ui.spinner();
                         }
-                        ui.label(RichText::new(rt.grid.row_count_label()).color(p.muted));
+                        if !graphite {
+                            ui.label(RichText::new(rt.grid.row_count_label()).color(p.muted));
+                        }
                         ui.add(crate::theme::line_edit(&mut rt.grid.filter).hint_text(format!("{}  Filter rows", icon::FUNNEL)).desired_width(180.0));
                     }
                 }
@@ -1265,7 +1540,45 @@ impl Worksheet {
                 Pane::Plan => {}
             });
         });
-        ui.separator();
+        if !graphite {
+            ui.separator();
+            self.pane_ui(ui, st, &null, font);
+            return;
+        }
+        // hairlines from edge to edge of the sheet, and a footer about the rows
+        let line = egui::Stroke::new(1.0, theme::line(ui));
+        let top = ui.cursor().top() - ui.spacing().item_spacing.y;
+        ui.painter().hline(sheet.x_range().expand(theme::CONTENT_PAD as f32), top, line);
+        let rows = self.results.get(self.active_result).filter(|rt| self.pane == Pane::Results && rt.chart.is_none());
+        let foot = if rows.is_some() { 26.0 } else { 0.0 };
+        if let Some(rt) = rows {
+            let y = sheet.bottom() - foot;
+            ui.painter().hline(sheet.x_range().expand(theme::CONTENT_PAD as f32), y, line);
+            let part = egui::Rect::from_min_max(egui::pos2(sheet.left() + 8.0, y), sheet.right_bottom());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(part).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let g = &rt.grid;
+                let all = if g.more || g.cut || g.fetching { "" } else { ", all fetched" };
+                ui.label(RichText::new(format!("{}{all}", g.row_count_label())).size(12.0).color(p.muted));
+                if let Some((n, sum)) = g.selection_stats() {
+                    ui.label(RichText::new(format!("{n} cells")).size(12.0).color(p.muted));
+                    if let Some((sum, avg)) = sum {
+                        ui.label(RichText::new(format!("Sum {sum}")).size(12.0));
+                        ui.label(RichText::new(format!("Average {avg}")).size(12.0));
+                    }
+                }
+            });
+        }
+        let body = egui::Rect::from_min_max(egui::pos2(sheet.left(), top + 2.0), sheet.max - egui::vec2(0.0, foot));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(body.expand2(egui::vec2(4.0, 0.0))));
+            self.pane_ui(ui, st, &null, font);
+        });
+    }
+
+    /// The content of the open result tab.
+    fn pane_ui(&mut self, ui: &mut egui::Ui, st: &mut State, null: &str, font: f32) {
+        let p = theme::of(ui);
         match self.pane {
             Pane::Results => {
                 if self.results.len() > 1 {
@@ -1283,7 +1596,7 @@ impl Worksheet {
                         let t = rt.grid.visible_table(1000);
                         crate::chart::show(ui, &format!("chart{}", self.id), &t, rt.chart.unwrap_or_default());
                     }
-                    Some(rt) => match rt.grid.show(ui, &null, font - 1.0) {
+                    Some(rt) => match rt.grid.show(ui, null, font - 1.0) {
                         Some(grid::Action::FetchMore) => {
                             if rt.fetch.is_none()
                                 && let Some(s) = self.conn.as_deref().and_then(|c| st.main(c))
@@ -1310,7 +1623,7 @@ impl Worksheet {
             Pane::Output => text_pane(ui, &self.output, font - 1.0, "DBMS_OUTPUT.PUT_LINE and RAISE NOTICE output appears here."),
             Pane::Plan => match self.plan.as_mut() {
                 Some(g) => {
-                    g.show(ui, &null, font - 1.0);
+                    g.show(ui, null, font - 1.0);
                 }
                 None => {
                     ui.add_space(16.0);
@@ -1388,19 +1701,42 @@ impl Worksheet {
             self.shortcuts(ui, st);
         }
         let d = self.dialect(st);
-        if let Some(c) = self.conn.as_deref().and_then(|c| st.store.conn(c)).and_then(|c| c.color) {
+        let graphite = theme::graphite();
+        if !graphite && let Some(c) = self.conn.as_deref().and_then(|c| st.store.conn(c)).and_then(|c| c.color) {
             let r = ui.available_rect_before_wrap();
             ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 3.0)), 0.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
             ui.add_space(3.0);
         }
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 6)).show(ui, |ui| self.toolbar(ui, st));
+        if !graphite {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 6)).show(ui, |ui| self.toolbar(ui, st));
+        }
         let (top, bottom) = theme::vsplit(ui, egui::Id::unique(("split", self.id)), &mut self.results_h);
+        if graphite {
+            theme::sheet(ui, top);
+            theme::sheet(ui, bottom);
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(bottom), |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 4)).show(ui, |ui| self.results_ui(ui, st));
         });
+        // the lower corners of the sheet stay round
+        let top = if graphite { top.with_max_y(top.bottom() - 6.0) } else { top };
         ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
             let font = st.store.settings.editor_font;
+            if graphite {
+                egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| self.toolbar_graphite(ui, st));
+                let y = ui.cursor().top() - ui.spacing().item_spacing.y;
+                ui.painter().hline(top.x_range(), y, egui::Stroke::new(1.0, theme::line(ui)));
+                self.editor.marks = self.marks(st);
+            }
+            let old_len = self.editor.text.len();
             let out = self.editor.show(ui, d, font);
+            if out.changed && !self.notes.is_empty() {
+                self.move_notes(d, old_len);
+                ui.ctx().request_repaint();
+            }
+            if graphite {
+                self.mark_statement(d, ui.ctx());
+            }
             self.ghost_tick(st, out.changed, ui.ctx());
             if let Some(req) = out.complete {
                 self.complete(st, req);
@@ -1501,6 +1837,35 @@ mod tests {
     }
 
     #[test]
+    fn notes_follow_their_statement() {
+        let d = Dialect::Oracle;
+        let text = "select 1 from dual;\n\nselect nam from star;\n";
+        let mut w = Worksheet::new(None, text.into(), None);
+        let item = |sql: &str| Item { sql: sql.into(), start: text.find(sql).unwrap(), binds: None };
+        let step = |outcome| Step { outcome, output: Vec::new(), ms: 3, serveroutput: None, edit: None };
+        let rows = Table { cols: Vec::new(), rows: vec![vec![Some("1".into())]] };
+        let a = w.note("c", &item("select 1 from dual"), &step(Ok(Outcome::Rows { table: rows, more: false, tag: 0 }))).unwrap();
+        let mut e = crate::db::DbError::new("ORA-00904: \"NAM\": invalid identifier\nHelp: ...");
+        e.offset = Some(7);
+        let b = w.note("c", &item("select nam from star"), &step(Err(e))).unwrap();
+        assert_eq!((a.text.as_str(), b.text.as_str(), &b.sql[b.error.clone()]), ("1 row in 3 ms", "ORA-00904: \"NAM\": invalid identifier", "nam"));
+        w.notes = vec![a, b];
+        let edit = |w: &mut Worksheet, at: usize, s: &str| {
+            let old = w.editor.text.len();
+            w.editor.text.insert_str(at, s);
+            w.move_notes(d, old);
+            w.notes.iter().map(|n| n.start).collect::<Vec<_>>()
+        };
+        // a line above moves both, one between only the second, one behind neither
+        assert_eq!(edit(&mut w, 0, "-- x\n"), [5, 26]);
+        assert_eq!(edit(&mut w, 25, "\n"), [5, 27]);
+        let end = w.editor.text.len();
+        assert_eq!(edit(&mut w, end, "select 2 from dual"), [5, 27]);
+        // a changed statement loses its note
+        assert_eq!(edit(&mut w, 13, " + 1"), [31]);
+    }
+
+    #[test]
     fn script_table() {
         let t = Table {
             cols: vec![
@@ -1544,6 +1909,13 @@ mod tests {
         let err = exec_step(ora.as_mut(), "DESCRIBE no_such_table", &[], 50, None).unwrap().outcome.err().unwrap();
         assert_eq!(err.msg, "ERROR: object no_such_table does not exist");
     }
+}
+
+/// The name or word at byte `off`, what an error message points at.
+fn word_at(s: &str, off: usize) -> std::ops::Range<usize> {
+    let start = floor_boundary(s, off);
+    let len = s[start..].find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))).unwrap_or(s.len() - start);
+    start..start + len
 }
 
 /// The first line of an error message, cut to fit beside a line of code.

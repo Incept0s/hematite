@@ -199,6 +199,10 @@ impl ObjectView {
         ObjectView { id, conn, obj, d, tab, infos: HashMap::new(), ddl: None, data: Data::default(), code, export: None }
     }
 
+    pub fn show_sql(&mut self) {
+        self.tab = VTab::Sql;
+    }
+
     fn target(&self) -> String {
         sql::qualified(&self.obj.schema, &self.obj.name, self.d)
     }
@@ -287,7 +291,7 @@ impl ObjectView {
                 Ok(msgs) => {
                     let autocommit = st.conns.get(&self.conn).is_some_and(|l| l.autocommit);
                     if !autocommit {
-                        st.live(&self.conn).tx_pending = true;
+                        st.live(&self.conn).tx_add(Some(msgs.len() as u64));
                     }
                     let note = if autocommit { "" } else { " Commit to make them permanent." };
                     st.toast(format!("{} change(s) saved.{note}", msgs.len()), ToastKind::Info);

@@ -2,11 +2,12 @@
 //! the same type), Phosphor icons, one rust accent (the app is named after an
 //! iron oxide), light and dark.
 
-use crate::store::{FontFace, FontPick, Settings, ThemePref};
+use crate::store::{Design, Env, FontFace, FontPick, Settings, ThemePref};
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme, ThemePreference, Visuals};
 use std::process::Command;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 
 #[derive(Clone, Copy)]
@@ -29,7 +30,135 @@ pub struct Pal {
     pub cell_sel: Color32,
 }
 
+static GRAPHITE: AtomicBool = AtomicBool::new(false);
+
+/// The Graphite design is on (Settings, Design); otherwise the original one.
+pub fn graphite() -> bool {
+    GRAPHITE.load(Ordering::Relaxed)
+}
+
+const fn rgb(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+/// Graphite's surfaces: sheets (editor, results) lie one tone above the ground.
+#[derive(Clone, Copy)]
+pub struct Tone {
+    pub ground: Color32,
+    pub sheet: Color32,
+    pub raised: Color32,
+    pub line: Color32,
+    /// Edge of keys, fields and buttons.
+    pub edge: Color32,
+    /// The line with the cursor.
+    pub band: Color32,
+    pub text: Color32,
+    pub strong: Color32,
+    pub faint: Color32,
+    pub blue: Color32,
+    /// Bars behind the numbers of a result.
+    pub bar: Color32,
+}
+
+pub fn tone(dark: bool) -> Tone {
+    if dark {
+        Tone {
+            ground: rgb(0x121110),
+            sheet: rgb(0x1C1A18),
+            raised: rgb(0x2A2724),
+            line: rgb(0x2F2B28),
+            edge: rgb(0x45403B),
+            band: rgb(0x24211F),
+            text: rgb(0xCFC8C2),
+            strong: rgb(0xF0ECE8),
+            faint: rgb(0x8A817A),
+            blue: rgb(0x86B4DE),
+            bar: rgb(0x9A5A38),
+        }
+    } else {
+        Tone {
+            ground: rgb(0xE9E5E1),
+            sheet: rgb(0xFBFAF8),
+            raised: rgb(0xEEEAE6),
+            line: rgb(0xDDD7D1),
+            edge: rgb(0xC3BAB2),
+            band: rgb(0xF3EFEB),
+            text: rgb(0x3A342F),
+            strong: rgb(0x1C1714),
+            faint: rgb(0x736A62),
+            blue: rgb(0x2B5F95),
+            bar: rgb(0xDBA283),
+        }
+    }
+}
+
+/// Copper marks where you are and nothing else; amber is production or
+/// uncommitted, red is failed.
+fn graphite_pal(dark: bool) -> Pal {
+    let tint = |c: Color32, a: u8| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a);
+    let (accent, ok, warn, err) = if dark {
+        (rgb(0xE67E45), rgb(0x7FC592), rgb(0xF0C24B), rgb(0xFF6B66))
+    } else {
+        (rgb(0xB5481A), rgb(0x2F6B3A), rgb(0x85560A), rgb(0xB4232A))
+    };
+    let [on_accent, muted, keyword, string, comment, number, bind, function] = if dark {
+        [0x1F0F06, 0xA79E97, 0xDC9A70, 0xA9C48F, 0x857C75, 0x93BEDF, 0xE39AB8, 0xE9CF9A]
+    } else {
+        [0xFFFFFF, 0x625A53, 0x9A4318, 0x4B6626, 0x736A62, 0x2B5F95, 0x9C3364, 0x735208]
+    }
+    .map(rgb);
+    Pal {
+        accent,
+        on_accent,
+        muted,
+        keyword,
+        string,
+        comment,
+        number,
+        bind,
+        function,
+        ok,
+        warn,
+        err,
+        added: tint(ok, 34),
+        changed: tint(warn, 34),
+        deleted: tint(err, 34),
+        cell_sel: tint(accent, if dark { 40 } else { 34 }),
+    }
+}
+
+pub fn env_color(env: Env, dark: bool) -> Color32 {
+    match env {
+        Env::Prod => graphite_pal(dark).warn,
+        Env::Test => graphite_pal(dark).bind,
+        Env::Dev => graphite_pal(dark).ok,
+        Env::Lab => tone(dark).blue,
+    }
+}
+
+/// An environment tag with its left edge and centre line at `at`: production
+/// is solid, the others are only tinted.
+pub fn env_tag(p: &egui::Painter, at: egui::Pos2, env: Env, dark: bool) -> egui::Rect {
+    let c = env_color(env, dark);
+    let solid = env == Env::Prod;
+    // the same signal yellow on light and dark
+    let (fill, ink) = if solid { (rgb(0xF0C24B), rgb(0x1F0F06)) } else { (c.gamma_multiply(0.18), c) };
+    let g = p.layout_no_wrap(env.label().into(), semibold(10.0), ink);
+    let r = egui::Rect::from_min_size(at - egui::vec2(0.0, 8.0), egui::vec2(g.size().x + 10.0, 16.0));
+    p.rect_filled(r, 4.0, fill);
+    p.galley(r.center() - g.size() / 2.0, g, ink);
+    r
+}
+
+/// A sheet of the Graphite design, under whatever is drawn next.
+pub fn sheet(ui: &egui::Ui, r: egui::Rect) {
+    ui.painter().rect_filled(r, 10.0, ui.visuals().window_fill);
+}
+
 pub fn pal(dark: bool) -> Pal {
+    if graphite() {
+        return graphite_pal(dark);
+    }
     if dark {
         Pal {
             accent: Color32::from_rgb(0xE0, 0x7A, 0x45),
@@ -118,9 +247,11 @@ fn font_file(setting: &str, fallback: &str) -> Option<Vec<u8>> {
 /// Phosphor maps a-z, space and '-' to blank ligature glyphs. Move those
 /// cmap segments into the surrogate range, which no `char` can hit, so the
 /// icon font can go first, ahead of UI fonts with private-use glyphs of their own.
-fn icon_font() -> Vec<u8> {
-    // Bold: at 13-14 px Regular's strokes are thinner than the text's and look faint
-    let mut d = egui_phosphor::Variant::Bold.font_bytes().to_vec();
+fn icon_font(design: Design) -> Vec<u8> {
+    // Bold: at 13-14 px Regular's strokes are thinner than the text's and look faint.
+    // Graphite wants the lighter line; both use the same codepoints.
+    let variant = if design == Design::Graphite { egui_phosphor::Variant::Regular } else { egui_phosphor::Variant::Bold };
+    let mut d = variant.font_bytes().to_vec();
     let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as usize;
     let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
     for i in 0..be16(&d, 4) {
@@ -295,7 +426,7 @@ pub fn install_fonts(ctx: &egui::Context, s: &Settings) {
     if let Some(data) = s.ui_font.as_ref().and_then(|f| face_data(f.semibold.as_ref().unwrap_or(&f.regular), 600.0)) {
         add_font(&mut fonts, "picked-ui-semibold", data, std::slice::from_ref(&semibold));
     }
-    let icons = FontData::from_owned(icon_font()).tweak(egui::FontTweak { y_offset_factor: 0.1, ..Default::default() });
+    let icons = FontData::from_owned(icon_font(s.design)).tweak(egui::FontTweak { y_offset_factor: 0.1, ..Default::default() });
     add_font(&mut fonts, "phosphor", icons, &[FontFamily::Proportional, FontFamily::Monospace, semibold]);
     ctx.set_fonts(fonts);
 }
@@ -327,7 +458,10 @@ pub fn animations_enabled() -> bool {
 fn visuals(dark: bool) -> Visuals {
     let p = pal(dark);
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
-    let (panel, window, extreme, faint, line, text) = if dark {
+    let (panel, window, extreme, faint, line, text) = if graphite() {
+        let t = tone(dark);
+        (t.ground, t.sheet, if dark { rgb(0x151312) } else { Color32::WHITE }, t.band, t.line, t.text)
+    } else if dark {
         (
             Color32::from_rgb(0x1A, 0x1C, 0x20),
             Color32::from_rgb(0x22, 0x25, 0x2A),
@@ -373,6 +507,16 @@ fn visuals(dark: bool) -> Visuals {
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, if dark { Color32::from_rgb(0x6B, 0x71, 0x7B) } else { Color32::from_rgb(0x8D, 0x94, 0x9E) });
+    if graphite() {
+        let t = tone(dark);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.edge);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.faint);
+        // `strong` text takes the active colour
+        v.widgets.active.fg_stroke = Stroke::new(1.0, t.strong);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            (w.weak_bg_fill, w.bg_fill) = (t.raised, t.raised);
+        }
+    }
     v
 }
 
@@ -448,6 +592,7 @@ pub fn hover_veil(ctx: &egui::Context) {
 }
 
 pub fn apply(ctx: &egui::Context, s: &Settings) {
+    GRAPHITE.store(s.design == Design::Graphite, Ordering::Relaxed);
     ctx.replace_widget_theme::<egui::widget_style::ButtonStyle>(CalmHover);
     ctx.replace_widget_theme::<egui::widget_style::CheckboxStyle>(CalmHover);
     for theme in [Theme::Light, Theme::Dark] {
@@ -485,7 +630,27 @@ pub fn mono(size: f32) -> egui::FontId {
 /// A filled call-to-action button in the accent colour.
 pub fn primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
     let p = of(ui);
-    ui.add(egui::Button::new(egui::RichText::new(text.into()).color(p.on_accent)).fill(p.accent))
+    let b = egui::Button::new(egui::RichText::new(text.into()).color(p.on_accent)).fill(p.accent);
+    ui.add(if graphite() { b.stroke(Stroke::NONE) } else { b })
+}
+
+/// A tab of the Graphite result pane: plain text, underlined in copper while open.
+pub fn text_tab(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
+    let t = tone(ui.visuals().dark_mode);
+    let p = of(ui);
+    let (font, fg) = if on { (semibold(13.0), t.strong) } else { (FontId::proportional(13.0), p.muted) };
+    let g = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(g.size().x + 16.0, 34.0), egui::Sense::click());
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, fg);
+    if on {
+        let line = egui::Rect::from_min_max(rect.left_bottom() + egui::vec2(8.0, -2.0), rect.right_bottom() - egui::vec2(8.0, 0.0));
+        ui.painter().rect_filled(line, 1.0, p.accent);
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, text));
+    r
 }
 
 /// Key names as this platform writes them: Cmd for Ctrl on macOS.
@@ -540,7 +705,13 @@ pub fn radio<T: PartialEq>(ui: &mut egui::Ui, current: &mut T, value: T, text: &
 /// The label keeps its own colour: egui paints label and tick with the same stroke.
 fn toggle_look(ui: &mut egui::Ui, on: bool) {
     let p = of(ui);
-    let edge = if ui.visuals().dark_mode { Color32::from_rgb(0x6B, 0x71, 0x7B) } else { Color32::from_rgb(0x8D, 0x94, 0x9E) };
+    let edge = if graphite() {
+        tone(ui.visuals().dark_mode).faint
+    } else if ui.visuals().dark_mode {
+        Color32::from_rgb(0x6B, 0x71, 0x7B)
+    } else {
+        Color32::from_rgb(0x8D, 0x94, 0x9E)
+    };
     let w = &mut ui.visuals_mut().widgets;
     for (v, hovered) in [(&mut w.inactive, false), (&mut w.hovered, true), (&mut w.active, true)] {
         if on {
@@ -572,8 +743,9 @@ pub fn submitted(ui: &egui::Ui, r: &egui::Response) -> bool {
 /// divider; `bottom_h` is the bottom height and follows the pointer 1:1.
 pub fn vsplit(ui: &mut egui::Ui, id: egui::Id, bottom_h: &mut f32) -> (egui::Rect, egui::Rect) {
     let avail = ui.available_rect_before_wrap();
-    let gap = 7.0;
-    let max = (avail.height() - 120.0).max(90.0);
+    // Graphite: the ground between two sheets, the toolbar inside the upper one
+    let (gap, top_min) = if graphite() { (8.0, 170.0) } else { (7.0, 120.0) };
+    let max = (avail.height() - top_min).max(90.0);
     *bottom_h = bottom_h.clamp(90.0, max);
     let split_y = avail.max.y - *bottom_h - gap;
     let top = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x, split_y));
@@ -589,6 +761,8 @@ pub fn vsplit(ui: &mut egui::Ui, id: egui::Id, bottom_h: &mut f32) -> (egui::Rec
     }
     let stroke = if active {
         Stroke::new(2.0, of(ui).accent)
+    } else if graphite() {
+        Stroke::NONE
     } else {
         ui.visuals().widgets.noninteractive.bg_stroke
     };
@@ -656,6 +830,34 @@ pub fn dock_style(ui: &egui::Ui) -> egui_dock::Style {
     s.buttons.close_tab_active_color = fg;
     s.buttons.close_tab_bg_fill = v.widgets.hovered.weak_bg_fill;
     s.overlay.selection_color = p.cell_sel;
+    if graphite() {
+        // tabs stand on the ground, the open one is part of its sheet
+        s.tab_bar.height = 36.0;
+        s.tab_bar.hline_color = Color32::TRANSPARENT;
+        s.tab_bar.inner_margin = egui::Margin { left: 12, right: 8, top: 0, bottom: 0 };
+        s.tab.spacing = 4.0;
+        s.tab.tab_body.bg_fill = chrome;
+        let round = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+        for t in [&mut s.tab.active, &mut s.tab.focused] {
+            t.outline_color = Color32::TRANSPARENT;
+            t.text_color = v.strong_text_color();
+        }
+        for t in [
+            &mut s.tab.active,
+            &mut s.tab.focused,
+            &mut s.tab.inactive,
+            &mut s.tab.hovered,
+            &mut s.tab.active_with_kb_focus,
+            &mut s.tab.focused_with_kb_focus,
+            &mut s.tab.inactive_with_kb_focus,
+        ] {
+            t.corner_radius = round;
+        }
+        s.separator.width = 8.0;
+        s.separator.color_idle = chrome;
+        s.separator.color_hovered = line(ui);
+        s.separator.color_dragged = line(ui);
+    }
     s
 }
 
@@ -713,6 +915,8 @@ fn round_button(ui: &egui::Ui, r: egui::Response, glyph: &str, label: &str) -> e
     let t = hover_fade(ui.ctx(), r.id, r.hovered());
     let bg = if r.is_pointer_button_down_on() {
         v.widgets.active.weak_bg_fill
+    } else if graphite() {
+        v.widgets.inactive.weak_bg_fill.gamma_multiply(t)
     } else {
         v.widgets.inactive.weak_bg_fill.lerp_to_gamma(v.widgets.hovered.weak_bg_fill, t)
     };
@@ -757,21 +961,34 @@ pub fn tile(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
 
 /// One key drawn as a keycap: a raised rounded key with a darker lower edge.
 pub fn keycap(ui: &mut egui::Ui, key: &str) -> egui::Response {
-    let dark = ui.visuals().dark_mode;
-    let (face, edge, base, fg) = if dark {
+    let galley = ui.painter().layout_no_wrap(key.to_string(), semibold(11.5), Color32::PLACEHOLDER);
+    let size = egui::vec2((galley.size().x + 14.0).max(24.0), 24.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+    paint_keycap(ui.painter(), rect, galley, ui.visuals().dark_mode);
+    r
+}
+
+/// A small keycap with its left edge and centre line at `at`, for hints inside fields and text.
+pub fn keycap_at(p: &egui::Painter, at: egui::Pos2, key: &str, dark: bool) -> egui::Rect {
+    let galley = p.layout_no_wrap(key.to_string(), semibold(10.5), Color32::PLACEHOLDER);
+    let rect = egui::Rect::from_min_size(at - egui::vec2(0.0, 10.0), egui::vec2(galley.size().x + 12.0, 20.0));
+    paint_keycap(p, rect, galley, dark);
+    rect
+}
+
+fn paint_keycap(p: &egui::Painter, rect: egui::Rect, galley: Arc<egui::Galley>, dark: bool) {
+    let (face, edge, base, fg) = if graphite() {
+        let t = tone(dark);
+        (t.raised, t.edge, if dark { rgb(0x0C0B0A) } else { t.edge }, t.text)
+    } else if dark {
         (Color32::from_rgb(0x2E, 0x32, 0x39), Color32::from_rgb(0x4A, 0x4F, 0x57), Color32::from_rgb(0x0D, 0x0E, 0x11), Color32::from_rgb(0xE6, 0xE8, 0xEB))
     } else {
         (Color32::WHITE, Color32::from_rgb(0xBF, 0xC5, 0xCD), Color32::from_rgb(0xA3, 0xAA, 0xB4), Color32::from_rgb(0x0F, 0x17, 0x2A))
     };
-    let galley = ui.painter().layout_no_wrap(key.to_string(), semibold(11.5), fg);
-    let size = egui::vec2((galley.size().x + 14.0).max(24.0), 24.0);
-    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
     let cap = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(0.0, 3.0));
-    let p = ui.painter();
     p.rect_filled(cap.translate(egui::vec2(0.0, 3.0)), 5.0, base);
     p.rect(cap, 5.0, face, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     p.galley(cap.center() - galley.size() / 2.0, galley, fg);
-    r
 }
 
 /// Key combinations as keycaps: "Ctrl+Shift+Enter / F5" gives three keys, "or", one key.

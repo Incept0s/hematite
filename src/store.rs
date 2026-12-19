@@ -93,6 +93,9 @@ pub struct ConnConfig {
     pub diagnostics_pack: bool,
     #[serde(default)]
     pub tuning_pack: bool,
+    /// Shown as a tag in the Graphite design.
+    #[serde(default)]
+    pub env: Option<Env>,
 }
 
 impl ConnConfig {
@@ -117,6 +120,7 @@ impl ConnConfig {
             autocommit: dialect != Dialect::Oracle,
             diagnostics_pack: false,
             tuning_pack: false,
+            env: None,
         }
     }
 
@@ -146,6 +150,36 @@ pub enum ThemePref {
     Dark,
 }
 
+/// How the window looks: colours, icons and layout.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Design {
+    #[default]
+    Original,
+    Graphite,
+}
+
+/// What a connection is for. Production is marked so that it cannot be overlooked.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Env {
+    Prod,
+    Test,
+    Dev,
+    Lab,
+}
+
+impl Env {
+    pub const ALL: [Env; 4] = [Env::Prod, Env::Test, Env::Dev, Env::Lab];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Env::Prod => "PROD",
+            Env::Test => "TEST",
+            Env::Dev => "DEV",
+            Env::Lab => "LAB",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -155,6 +189,7 @@ pub struct Settings {
     pub script_rows: usize,
     pub editor_font: f32,
     pub theme: ThemePref,
+    pub design: Design,
     pub null_text: String,
     pub capture_output: bool,
     pub sidebar: bool,
@@ -198,6 +233,7 @@ impl Default for Settings {
             script_rows: 5000,
             editor_font: 14.0,
             theme: ThemePref::System,
+            design: Design::Original,
             null_text: "(null)".into(),
             capture_output: true,
             sidebar: true,

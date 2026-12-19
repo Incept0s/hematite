@@ -4,6 +4,7 @@
 use crate::app::{Action, Confirm, State};
 use crate::db::{InfoTab, ObjKind, ObjRef, Table, Task};
 use crate::sql::{self, Dialect};
+use crate::store::Env;
 use crate::theme;
 use egui::{Color32, Id, Key, Modifiers, RichText, Sense};
 use egui_phosphor::bold as icon;
@@ -28,11 +29,38 @@ impl<T> Load<T> {
     }
 }
 
+/// Whole-schema lists the Graphite design shows, each one catalog query.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cat {
+    /// Table, column, 'P' or 'R', referenced table.
+    Keys,
+    /// Table, rows as the optimizer statistics estimate them.
+    Rows,
+    /// Table, column, type.
+    Columns,
+}
+
+fn rows_sql(d: Dialect) -> &'static str {
+    match d {
+        Dialect::Oracle => "SELECT table_name, num_rows FROM all_tables WHERE owner = :1 AND num_rows IS NOT NULL",
+        // -1: never analysed
+        Dialect::Postgres => {
+            "SELECT c.relname, c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND c.reltuples >= 0"
+        }
+        Dialect::MySql => {
+            "SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' AND TABLE_ROWS IS NOT NULL"
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ConnTree {
     schemas: Option<Load<Vec<String>>>,
     pub objects: HashMap<(String, ObjKind), Load<Vec<(String, bool)>>>,
     columns: HashMap<(String, String), Load<Table>>,
+    catalog: HashMap<(String, Cat), Load<Table>>,
     /// Statements run from the tree (drop, compile) and what to reload after.
     pub pending: Vec<(Task<()>, Option<(String, ObjKind)>)>,
 }
@@ -45,6 +73,7 @@ impl ConnTree {
         }
         self.objects.values_mut().for_each(Load::poll);
         self.columns.values_mut().for_each(Load::poll);
+        self.catalog.values_mut().for_each(Load::poll);
         let mut errors = Vec::new();
         let mut i = 0;
         while i < self.pending.len() {
@@ -66,8 +95,83 @@ impl ConnTree {
     pub fn invalidate(&mut self) {
         self.objects.clear();
         self.columns.clear();
+        self.catalog.clear();
         self.schemas = None;
     }
+}
+
+/// Objects of one kind, loaded on first use.
+pub fn objects<'a>(st: &'a mut State, conn: &str, schema: &str, kind: ObjKind) -> Option<&'a Load<Vec<(String, bool)>>> {
+    let key = (schema.to_string(), kind);
+    if st.conns.get(conn).is_some_and(|l| !l.tree.objects.contains_key(&key)) {
+        let (ctx, s) = (st.ctx.clone(), schema.to_string());
+        if let Some(t) = st.meta(conn).map(|m| m.run(&ctx, move |db| db.objects(&s, kind))) {
+            st.live(conn).tree.objects.insert(key.clone(), Load::Loading(t));
+        }
+    }
+    st.conns.get(conn).and_then(|l| l.tree.objects.get(&key))
+}
+
+/// Select an object's row in the tree; the table panel follows it.
+pub fn select(ui: &egui::Ui, conn: &str, obj: &ObjRef) {
+    let id = Id::unique(("obj", conn, obj.schema.as_str(), obj.kind, obj.name.as_str()));
+    ui.data_mut(|d| d.insert_temp(Id::unique("tree_selected"), id));
+}
+
+/// Columns of a table or view as [`InfoTab::Columns`] lists them, loaded on first use.
+pub fn columns<'a>(st: &'a mut State, conn: &str, schema: &str, name: &str) -> Option<&'a Load<Table>> {
+    let key = (schema.to_string(), name.to_string());
+    if st.conns.get(conn).is_some_and(|l| !l.tree.columns.contains_key(&key)) {
+        let ctx = st.ctx.clone();
+        let o = ObjRef { kind: ObjKind::Table, schema: schema.into(), name: name.into() };
+        if let Some(t) = st.meta(conn).map(|m| m.run(&ctx, move |db| db.info(&o, InfoTab::Columns))) {
+            st.live(conn).tree.columns.insert(key.clone(), Load::Loading(t));
+        }
+    }
+    st.conns.get(conn).and_then(|l| l.tree.columns.get(&key))
+}
+
+/// One of the whole-schema lists, loaded on first use; `None` until it is there.
+pub fn catalog<'a>(st: &'a mut State, conn: &str, schema: &str, cat: Cat) -> Option<&'a Table> {
+    let key = (schema.to_string(), cat);
+    if st.conns.get(conn).is_some_and(|l| !l.tree.catalog.contains_key(&key)) {
+        let (ctx, d, s) = (st.ctx.clone(), st.dialect(conn), schema.to_string());
+        let sql = match cat {
+            Cat::Keys => crate::diagram::keys_sql(d),
+            Cat::Rows => rows_sql(d),
+            Cat::Columns => crate::diagram::cols_sql(d),
+        };
+        if let Some(t) = st.meta(conn).map(|m| m.run(&ctx, move |db| db.query(sql, &[&s]))) {
+            st.live(conn).tree.catalog.insert(key.clone(), Load::Loading(t));
+        }
+    }
+    match st.conns.get(conn)?.tree.catalog.get(&key) {
+        Some(Load::Ready(t)) => Some(t),
+        _ => None,
+    }
+}
+
+/// A row count short enough for the tree: 31, 1.2k, 48.7k, 3.1M.
+pub fn short_count(n: u64) -> String {
+    let (v, unit) = match n {
+        0..1_000 => return n.to_string(),
+        1_000..999_950 => (n as f64 / 1e3, "k"),
+        999_950..999_950_000 => (n as f64 / 1e6, "M"),
+        _ => (n as f64 / 1e9, "G"),
+    };
+    format!("{v:.1}{unit}").replace(".0", "")
+}
+
+/// "Oracle 23ai" or "PostgreSQL 17.2" from the server's version banner.
+pub fn short_version(d: Dialect, banner: &str) -> String {
+    let name = match d {
+        Dialect::Oracle => "Oracle",
+        Dialect::Postgres => "PostgreSQL",
+        Dialect::MySql if banner.contains("MariaDB") => "MariaDB",
+        Dialect::MySql => "MySQL",
+    };
+    let version = banner.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit())).unwrap_or("");
+    format!("{name} {}", version.split('-').next().unwrap_or("")).trim_end().to_string()
 }
 
 pub fn kind_icon(kind: ObjKind) -> &'static str {
@@ -87,7 +191,7 @@ pub fn kind_icon(kind: ObjKind) -> &'static str {
     }
 }
 
-fn kinds(d: Dialect) -> &'static [ObjKind] {
+pub fn kinds(d: Dialect) -> &'static [ObjKind] {
     use ObjKind::*;
     match d {
         Dialect::Oracle => &[Table, View, MView, Index, Sequence, Synonym, Procedure, Function, Package, Trigger, Type, DbLink],
@@ -101,6 +205,8 @@ const ROWS: &str = "tree_rows";
 /// Row that Enter activated, or that the Right key opened.
 const ACTIVATE: &str = "tree_activate";
 const KEY_OPEN: &str = "tree_key_open";
+/// Row to scroll to once the table panel has taken its place under the tree.
+const REVEAL: &str = "tree_reveal";
 
 /// The flag `name` is set for row `id`; clears it.
 fn take_flag(ui: &egui::Ui, name: &str, id: Id) -> bool {
@@ -159,6 +265,7 @@ fn row(
     color: Color32,
     text: &str,
     sub: &str,
+    env: Option<Env>,
 ) -> (egui::Response, bool) {
     let sel_key = Id::unique("tree_selected");
     let mut open = ui.data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
@@ -168,7 +275,7 @@ fn row(
         // a clicked row takes the keyboard, so the arrow keys continue from it
         resp.request_focus();
     }
-    if resp.gained_focus() {
+    if resp.gained_focus() || take_flag(ui, REVEAL, id) {
         resp.scroll_to_me(None);
     }
     if resp.has_focus() {
@@ -191,6 +298,16 @@ fn row(
     }
     let p = theme::of(ui);
     let selected = ui.data(|d| d.get_temp::<Id>(sel_key)) == Some(id);
+    if theme::graphite() {
+        // a row that only groups others ("Tables") needs no icon
+        let glyph = if expandable && toggle_on_click && depth > 0 { "" } else { glyph };
+        paint_graphite(ui, rect, depth, expandable.then_some(open), glyph, color, text, sub, env, selected);
+        if resp.has_focus() && !selected {
+            ui.painter().rect_stroke(rect.shrink(0.5), 6.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TreeItem, true, text));
+        return (resp, open);
+    }
     if selected {
         ui.painter().rect_filled(rect, 6.0, p.cell_sel);
     }
@@ -217,8 +334,67 @@ fn row(
     (resp, open)
 }
 
+/// A tree row of the Graphite design: guides for the levels above, counts and
+/// types at the right edge, copper only on the selected row's icon.
+#[allow(clippy::too_many_arguments)]
+fn paint_graphite(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    depth: usize,
+    open: Option<bool>,
+    glyph: &str,
+    color: Color32,
+    text: &str,
+    sub: &str,
+    env: Option<Env>,
+    selected: bool,
+) {
+    let dark = ui.visuals().dark_mode;
+    let (t, p) = (theme::tone(dark), theme::of(ui));
+    let painter = ui.painter_at(rect.expand2(egui::vec2(0.0, 0.5)));
+    if selected {
+        painter.rect_filled(rect, 6.0, t.raised);
+    }
+    let caret_x = |d: usize| rect.left() + 12.0 + d as f32 * 16.0;
+    for d in 1..depth {
+        painter.vline(caret_x(d), rect.y_range().expand(0.5), egui::Stroke::new(1.0, t.line));
+    }
+    let cy = rect.center().y;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    if let Some(open) = open {
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        painter.text(egui::pos2(caret_x(depth), cy), egui::Align2::CENTER_CENTER, caret, egui::FontId::proportional(10.0), p.muted);
+    }
+    let mut x = caret_x(depth) + 10.0;
+    if !glyph.is_empty() {
+        let c = if selected && color == p.muted { p.accent } else { color };
+        painter.text(egui::pos2(x + 7.0, cy), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(font.size + 1.0), c);
+        x += 20.0;
+    }
+    let mut right = rect.right() - 8.0;
+    if !sub.is_empty() {
+        // the name has priority; what is left of the row goes to the note
+        let name_w = painter.layout_no_wrap(text.to_owned(), font.clone(), t.text).size().x + if env.is_some() { 50.0 } else { 0.0 };
+        let mut job = egui::text::LayoutJob::single_section(sub.to_owned(), egui::TextFormat::simple(egui::FontId::proportional(font.size * 0.88), t.faint));
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - name_w - 12.0).max(0.0));
+        let g = painter.layout_job(job);
+        let at = egui::pos2(right - g.size().x, cy - g.size().y / 2.0);
+        right = at.x - 8.0;
+        painter.galley(at, g, t.faint);
+    }
+    let (font, fg) = match depth {
+        0 => (theme::semibold(font.size), t.strong),
+        _ if selected => (font, t.strong),
+        _ => (font, t.text),
+    };
+    let name = elided(&painter, egui::pos2(x, cy), text, font, fg, right - x);
+    if let Some(env) = env {
+        theme::env_tag(&painter, egui::pos2(name.right() + 8.0, cy), env, dark);
+    }
+}
+
 /// Paint one line of text, cut with "…" where it would pass `max_w`.
-fn elided(painter: &egui::Painter, pos: egui::Pos2, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> egui::Rect {
+pub fn elided(painter: &egui::Painter, pos: egui::Pos2, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> egui::Rect {
     let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font, color));
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(0.0));
     let galley = painter.layout_job(job);
@@ -264,13 +440,13 @@ fn drop_sql(d: Dialect, obj: &ObjRef) -> String {
 /// (`Some(None)` for a new one).
 pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<String>> {
     let mut edit = None;
-    let conns: Vec<(String, String, String, Option<[u8; 3]>, Dialect)> =
-        st.store.conns.iter().map(|c| (c.id.clone(), c.name.clone(), c.summary(), c.color, c.dialect())).collect();
+    let conns: Vec<(String, String, String, Option<[u8; 3]>, Dialect, Option<Env>)> =
+        st.store.conns.iter().map(|c| (c.id.clone(), c.name.clone(), c.summary(), c.color, c.dialect(), c.env)).collect();
     let p = theme::of(ui);
     ui.spacing_mut().item_spacing.y = 1.0;
     keyboard(ui);
     let needle = filter.to_lowercase();
-    for (id, name, summary, color, d) in conns {
+    for (id, name, summary, color, d, env) in conns {
         let connected = st.main(&id).is_some();
         let connecting = st.is_connecting(&id);
         let glyph = if connected { icon::PLUGS_CONNECTED } else { icon::PLUG };
@@ -284,7 +460,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
             // a node left open in an earlier run has nothing to show until connected
             ui.data_mut(|dm| dm.insert_persisted(rid, false));
         }
-        let (resp, open) = row(ui, rid, 0, true, true, glyph, gcolor, &name, if connected { "" } else { &summary });
+        let (resp, open) = if theme::graphite() {
+            let dot = if connected { "●" } else { icon::CIRCLE };
+            let sub = st.main(&id).map(|s| short_version(d, &s.banner)).unwrap_or_default();
+            row(ui, rid, 0, true, true, dot, st.conn_color(&id).unwrap_or(gcolor), &name, &sub, env)
+        } else {
+            row(ui, rid, 0, true, true, glyph, gcolor, &name, if connected { "" } else { &summary }, None)
+        };
         let resp = resp.on_hover_text(format!("{summary}\n{}", if connected { "Connected" } else { "Not connected" }));
         if (resp.clicked() || take_flag(ui, KEY_OPEN, rid)) && open && !connected && !connecting {
             st.live(&id).then.push(Action::EnsureSheet(id.clone()));
@@ -369,7 +551,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
         schema_body(ui, st, &id, &schema, 1, d, &needle);
         let others = if d == Dialect::Oracle { "Other Users" } else { "Schemas" };
         let oid = Id::unique(("others", &id));
-        let (_, oopen) = row(ui, oid, 1, true, true, icon::USERS, p.muted, others, "");
+        let (_, oopen) = row(ui, oid, 1, true, true, icon::USERS, p.muted, others, "", None);
         if oopen {
             let ctx = st.ctx.clone();
             if st.conns.get(&id).is_some_and(|l| l.tree.schemas.is_none())
@@ -386,7 +568,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
                 Ok(v) => {
                     for s in v.into_iter().filter(|s| *s != schema) {
                         let sid = Id::unique(("schema", &id, &s));
-                        let (_, sopen) = row(ui, sid, 2, true, true, icon::USER, p.muted, &s, "");
+                        let (_, sopen) = row(ui, sid, 2, true, true, icon::USER, p.muted, &s, "", None);
                         if sopen {
                             schema_body(ui, st, &id, &s, 3, d, &needle);
                         }
@@ -402,7 +584,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
 
 fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, depth: usize, d: Dialect, needle: &str) {
     let p = theme::of(ui);
-    let ctx = st.ctx.clone();
     for &kind in kinds(d) {
         let key = (schema.to_string(), kind);
         let count = match st.conns.get(conn).and_then(|l| l.tree.objects.get(&key)) {
@@ -411,7 +592,7 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
             _ => String::new(),
         };
         let kid = Id::unique(("kind", conn, schema, kind));
-        let (resp, open) = row(ui, kid, depth, true, true, kind_icon(kind), p.muted, kind.plural(), &count);
+        let (resp, open) = row(ui, kid, depth, true, true, kind_icon(kind), p.muted, kind.plural(), &count, None);
         resp.context_menu(|ui| {
             if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
                 st.live(conn).tree.objects.remove(&key);
@@ -442,13 +623,7 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
         if !open {
             continue;
         }
-        if st.conns.get(conn).is_some_and(|l| !l.tree.objects.contains_key(&key)) {
-            let s2 = schema.to_string();
-            if let Some(t) = st.meta(conn).map(|s| s.run(&ctx, move |db| db.objects(&s2, kind))) {
-                st.live(conn).tree.objects.insert(key.clone(), Load::Loading(t));
-            }
-        }
-        let list = match st.conns.get(conn).and_then(|l| l.tree.objects.get(&key)) {
+        let list = match objects(st, conn, schema, kind) {
             Some(Load::Ready(v)) => Ok(v.iter().filter(|(n, _)| needle.is_empty() || n.to_lowercase().contains(needle)).cloned().collect::<Vec<_>>()),
             Some(Load::Failed(e)) => Err(e.clone()),
             _ => Err(String::new()),
@@ -457,8 +632,14 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
             Ok(items) if items.is_empty() => message(ui, depth + 1, if needle.is_empty() { "None" } else { "No match" }, p.muted),
             Ok(items) => {
                 const CAP: usize = 1000;
+                let mut rows: HashMap<String, String> = HashMap::new();
+                if theme::graphite() && kind == ObjKind::Table && let Some(t) = catalog(st, conn, schema, Cat::Rows) {
+                    let n = |r: usize| t.text(r, 1).parse().map(short_count).unwrap_or_default();
+                    rows = (0..t.rows.len()).map(|r| (t.text(r, 0).to_string(), n(r))).collect();
+                }
                 for (name, valid) in items.iter().take(CAP) {
-                    object_row(ui, st, conn, schema, kind, name, *valid, depth + 1, d);
+                    let sub = if *valid { rows.get(name).map_or("", String::as_str) } else { "invalid" };
+                    object_row(ui, st, conn, schema, kind, name, *valid, sub, depth + 1, d);
                 }
                 if items.len() > CAP {
                     message(ui, depth + 1, &format!("{} more; type in the filter to narrow the list.", items.len() - CAP), p.muted);
@@ -471,13 +652,21 @@ fn schema_body(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, dept
 }
 
 #[allow(clippy::too_many_arguments)]
-fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind: ObjKind, name: &str, valid: bool, depth: usize, d: Dialect) {
+fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind: ObjKind, name: &str, valid: bool, sub: &str, depth: usize, d: Dialect) {
     let p = theme::of(ui);
     let obj = ObjRef { kind, schema: schema.to_string(), name: name.to_string() };
     let expandable = matches!(kind, ObjKind::Table | ObjKind::View | ObjKind::MView);
     let oid = Id::unique(("obj", conn, schema, kind, name));
     let (glyph, color) = if valid { (kind_icon(kind), p.muted) } else { (icon::WARNING_CIRCLE, p.err) };
-    let (resp, open) = row(ui, oid, depth, expandable, false, glyph, color, name, if valid { "" } else { "invalid" });
+    let (resp, open) = row(ui, oid, depth, expandable, false, glyph, color, name, sub, None);
+    if expandable && ui.data(|dm| dm.get_temp::<Id>(Id::unique("tree_selected"))) == Some(oid) {
+        // the table panel under the tree follows the selection
+        if st.inspect.is_none() {
+            ui.data_mut(|dm| dm.insert_temp(Id::unique(REVEAL), oid));
+            ui.ctx().request_repaint();
+        }
+        st.inspect = Some((conn.to_string(), obj.clone()));
+    }
     if resp.double_clicked() || take_flag(ui, ACTIVATE, oid) {
         st.actions.push(Action::OpenObject { conn: conn.to_string(), obj: obj.clone() });
     }
@@ -534,15 +723,7 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
     if !open || !expandable {
         return;
     }
-    let ctx = st.ctx.clone();
-    let key = (schema.to_string(), name.to_string());
-    if st.conns.get(conn).is_some_and(|l| !l.tree.columns.contains_key(&key)) {
-        let o = ObjRef { kind: ObjKind::Table, ..obj.clone() };
-        if let Some(t) = st.meta(conn).map(|s| s.run(&ctx, move |db| db.info(&o, InfoTab::Columns))) {
-            st.live(conn).tree.columns.insert(key.clone(), Load::Loading(t));
-        }
-    }
-    let cols = match st.conns.get(conn).and_then(|l| l.tree.columns.get(&key)) {
+    let cols = match columns(st, conn, schema, name) {
         Some(Load::Ready(t)) => Ok((0..t.rows.len()).map(|r| (t.text(r, 0).to_string(), t.text(r, 1).to_string(), t.text(r, 4) == "PK")).collect::<Vec<_>>()),
         Some(Load::Failed(e)) => Err(e.clone()),
         _ => Err(String::new()),
@@ -551,7 +732,7 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
         Ok(cols) => {
             for (c, ty, pk) in cols {
                 let glyph = if pk { icon::KEY } else { icon::COLUMNS };
-                let (r, _) = row(ui, Id::unique(("col", conn, schema, name, &c)), depth + 1, false, false, glyph, p.muted, &c, &ty);
+                let (r, _) = row(ui, Id::unique(("col", conn, schema, name, &c)), depth + 1, false, false, glyph, p.muted, &c, &ty, None);
                 r.context_menu(|ui| {
                     if ui.button(format!("{}  Copy name", icon::COPY)).clicked() {
                         ui.ctx().copy_text(c.clone());
@@ -561,5 +742,58 @@ fn object_row(ui: &mut egui::Ui, st: &mut State, conn: &str, schema: &str, kind:
         }
         Err(e) if e.is_empty() => spinner_row(ui, depth + 1),
         Err(e) => message(ui, depth + 1, &e, p.err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row estimates of all three databases come back as (table, number).
+    #[test]
+    #[ignore]
+    fn live_row_estimates() {
+        let p = |d, port, service: &str, user: &str, password: &str| crate::db::ConnectParams {
+            dialect: Some(d),
+            host: "127.0.0.1".into(),
+            port,
+            service: service.into(),
+            user: user.into(),
+            password: password.into(),
+            ..Default::default()
+        };
+        let conns = [
+            crate::db::oracle::connect(&p(Dialect::Oracle, 1521, "FREEPDB1", "observer", "stars")).unwrap(),
+            crate::db::pg::connect(&p(Dialect::Postgres, 5433, "admin", "admin", "admin")).unwrap(),
+            crate::db::mysql::connect(&p(Dialect::MySql, 3307, "demo", "demo", "demo")).unwrap(),
+        ];
+        for mut c in conns {
+            let d = c.db.dialect();
+            let pg = d == Dialect::Postgres;
+            if pg {
+                // PostgreSQL has no estimate before the first ANALYZE
+                for sql in ["DROP TABLE IF EXISTS hematite_rows", "CREATE TABLE hematite_rows AS SELECT generate_series(1, 7) AS id", "ANALYZE hematite_rows"] {
+                    c.db.exec(sql, &[], 1).unwrap();
+                }
+            }
+            let rows = c.db.query(rows_sql(d), &[&c.schema]).unwrap();
+            if pg {
+                c.db.exec("DROP TABLE hematite_rows", &[], 1).unwrap();
+            }
+            assert!(!rows.rows.is_empty() && (0..rows.rows.len()).all(|r| rows.text(r, 1).parse::<u64>().is_ok()), "{d:?}: {:?}", rows.rows);
+            c.db.query(crate::diagram::keys_sql(d), &[&c.schema]).unwrap();
+            c.db.query(crate::diagram::cols_sql(d), &[&c.schema]).unwrap();
+        }
+    }
+
+    #[test]
+    fn short_forms() {
+        for (n, s) in [(0, "0"), (999, "999"), (1_000, "1k"), (1_234, "1.2k"), (48_700, "48.7k"), (999_949, "999.9k"), (999_950, "1M"), (3_100_000_000, "3.1G")] {
+            assert_eq!(short_count(n), s);
+        }
+        assert_eq!(short_version(Dialect::Oracle, "Oracle Database 23ai Free Release 23.0.0.0.0 - Develop"), "Oracle 23ai");
+        assert_eq!(short_version(Dialect::Postgres, "PostgreSQL 17.2 on x86_64-pc-linux-gnu"), "PostgreSQL 17.2");
+        assert_eq!(short_version(Dialect::MySql, "MySQL 8.4.3"), "MySQL 8.4.3");
+        assert_eq!(short_version(Dialect::MySql, "11.4.2-MariaDB"), "MariaDB 11.4.2");
     }
 }
