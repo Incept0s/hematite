@@ -1,25 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <title>Hematite</title>
-  <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3A2820"/>
-      <stop offset="1" stop-color="#1F1612"/>
-    </linearGradient>
-  </defs>
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
-  <!-- back database: dark oxide -->
-  <g>
-    <path d="M96 150 v176 a104 34 0 0 0 208 0 v-176 z" fill="#7A2A0C"/>
-    <path d="M96 209 a104 34 0 0 0 208 0" fill="none" stroke="#5A1E08" stroke-width="10"/>
-    <path d="M96 268 a104 34 0 0 0 208 0" fill="none" stroke="#5A1E08" stroke-width="10"/>
-    <ellipse cx="200" cy="150" rx="104" ry="34" fill="#A63A10"/>
-  </g>
-  <!-- front database: bright rust -->
-  <g>
-    <path d="M196 236 v176 a118 38 0 0 0 236 0 v-176 z" fill="#B7410E"/>
-    <path d="M196 295 a118 38 0 0 0 236 0" fill="none" stroke="#8A3210" stroke-width="11"/>
-    <path d="M196 354 a118 38 0 0 0 236 0" fill="none" stroke="#8A3210" stroke-width="11"/>
-    <ellipse cx="314" cy="236" rx="118" ry="38" fill="#E9925C"/>
-    <ellipse cx="314" cy="236" rx="118" ry="38" fill="none" stroke="#C9531A" stroke-width="6"/>
-  </g>
+<defs><linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34302C"/><stop offset="1" stop-color="#171513"/></linearGradient></defs>
+<rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+<rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="4"/>
+<!-- a database cut from the stone, in the rust red hematite is named for -->
+<polygon points="96.0,314.0 176.0,383.3 176.0,445.3 96.0,376.0" fill="#8C3420" stroke="#8C3420" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="176.0,383.3 336.0,383.3 336.0,445.3 176.0,445.3" fill="#6B2818" stroke="#6B2818" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="336.0,383.3 416.0,314.0 416.0,376.0 336.0,445.3" fill="#451A11" stroke="#451A11" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="416.0,314.0 336.0,383.3 176.0,383.3 96.0,314.0 176.0,244.7 336.0,244.7" fill="#2A1510" stroke="#2A1510" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="96.0,230.0 176.0,299.3 176.0,361.3 96.0,292.0" fill="#BD5230" stroke="#BD5230" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="176.0,299.3 336.0,299.3 336.0,361.3 176.0,361.3" fill="#963C24" stroke="#963C24" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="336.0,299.3 416.0,230.0 416.0,292.0 336.0,361.3" fill="#622617" stroke="#622617" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="416.0,230.0 336.0,299.3 176.0,299.3 96.0,230.0 176.0,160.7 336.0,160.7" fill="#35190F" stroke="#35190F" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="96.0,146.0 176.0,215.3 176.0,277.3 96.0,208.0" fill="#E8824A" stroke="#E8824A" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="176.0,215.3 336.0,215.3 336.0,277.3 176.0,277.3" fill="#C4562F" stroke="#C4562F" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="336.0,215.3 416.0,146.0 416.0,208.0 336.0,277.3" fill="#8A3520" stroke="#8A3520" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="256.0,146.0 96.0,146.0 176.0,76.7" fill="#F3A673" stroke="#F3A673" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="256.0,146.0 176.0,76.7 336.0,76.7" fill="#FAC7A2" stroke="#FAC7A2" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="256.0,146.0 336.0,76.7 416.0,146.0" fill="#F0A06B" stroke="#F0A06B" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="256.0,146.0 416.0,146.0 336.0,215.3" fill="#D9743F" stroke="#D9743F" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="256.0,146.0 336.0,215.3 176.0,215.3" fill="#E48B55" stroke="#E48B55" stroke-width="1.2" stroke-linejoin="round"/>
+<polygon points="256.0,146.0 176.0,215.3 96.0,146.0" fill="#EE9B66" stroke="#EE9B66" stroke-width="1.2" stroke-linejoin="round"/>
 </svg>
