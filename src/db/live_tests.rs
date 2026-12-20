@@ -161,6 +161,74 @@ fn postgres_roundtrip() {
 
 #[test]
 #[ignore]
+fn postgres_failed_statement() {
+    let mut db = pg();
+    let _ = db.exec("drop table if exists hematite_f", &[], 10);
+    db.exec("create table hematite_f (id int primary key)", &[], 10).unwrap();
+    let count = |db: &mut Box<dyn Db>| rows(db.exec("select count(*) from hematite_f", &[], 10).unwrap()).0.text(0, 0).to_string();
+    // manual commit: a savepoint can come first, and a statement that fails takes nothing else with it
+    db.set_autocommit(false);
+    db.exec("savepoint early", &[], 10).unwrap();
+    db.rollback().unwrap();
+    db.exec("select nam from hematite_f", &[], 10).err().unwrap();
+    db.exec("insert into hematite_f values (1)", &[], 10).unwrap();
+    db.exec("insert into hematite_f values (1)", &[], 10).err().unwrap();
+    db.explain("select nam from hematite_f").err().unwrap();
+    db.exec("savepoint mine", &[], 10).unwrap();
+    db.exec("insert into hematite_f values (2)", &[], 10).unwrap();
+    db.exec("rollback to mine", &[], 10).unwrap();
+    db.exec("insert into hematite_f values (3)", &[], 10).unwrap();
+    db.commit().unwrap();
+    db.rollback().unwrap();
+    assert_eq!(count(&mut db), "2");
+    db.rollback().unwrap();
+    // a page of rows can still be fetched after the savepoint around the query is gone
+    let (_, more, tag) = rows(db.exec("select id from hematite_f order by id", &[], 1).unwrap());
+    assert!(more);
+    assert_eq!(db.fetch(tag, 10).unwrap().0.len(), 1);
+    db.rollback().unwrap();
+    // one's own BEGIN keeps PostgreSQL's rules, but COMMIT says what happened
+    db.set_autocommit(true);
+    db.exec("begin", &[], 10).unwrap();
+    db.exec("insert into hematite_f values (4)", &[], 10).unwrap();
+    db.exec("select nam from hematite_f", &[], 10).err().unwrap();
+    let e = db.exec("commit", &[], 10).err().unwrap();
+    assert!(e.msg.contains("rolled all of it back"), "{}", e.msg);
+    assert_eq!(count(&mut db), "2");
+    // a COMMIT that fails ends the transaction, and work goes on in a new one
+    db.set_autocommit(false);
+    db.exec("create table hematite_f2 (id int references hematite_f deferrable initially deferred)", &[], 10).unwrap();
+    db.commit().unwrap();
+    for typed in [false, true] {
+        db.exec("insert into hematite_f2 values (99)", &[], 10).unwrap();
+        let r = if typed { db.exec("commit", &[], 10).map(|_| ()) } else { db.commit() };
+        assert!(r.unwrap_err().msg.contains("foreign key"));
+        db.exec("insert into hematite_f values (5)", &[], 10).unwrap();
+        db.rollback().unwrap();
+        assert_eq!(count(&mut db), "2");
+    }
+    db.exec("drop table hematite_f2, hematite_f", &[], 10).unwrap();
+    db.commit().unwrap();
+}
+
+#[test]
+#[ignore]
+fn ddl_does_not_wait_for_ever() {
+    for connect in [pg, my] {
+        let (mut busy, mut tree) = (connect(), connect());
+        busy.exec("create table if not exists hematite_l (id int)", &[], 10).unwrap();
+        busy.set_autocommit(false);
+        busy.exec("insert into hematite_l values (1)", &[], 10).unwrap();
+        let t = std::time::Instant::now();
+        let e = exec_ddl(tree.as_mut(), "drop table hematite_l").err().unwrap();
+        assert!(t.elapsed().as_secs() < 8 && e.msg.to_lowercase().contains("lock"), "{}", e.msg);
+        busy.rollback().unwrap();
+        exec_ddl(tree.as_mut(), "drop table hematite_l").unwrap();
+    }
+}
+
+#[test]
+#[ignore]
 fn mysql_roundtrip() {
     let mut db = my();
     let _ = db.exec("drop table if exists hematite_t", &[], 10);
@@ -234,6 +302,45 @@ fn mysql_roundtrip() {
     let plan = db.explain("select * from hematite_t where id = 3").unwrap();
     assert!(!plan.rows.is_empty());
     assert!(db.completion_names().unwrap().iter().any(|n| n == "hematite_t"));
+}
+
+#[test]
+#[ignore]
+fn edited_rows_are_saved_together() {
+    let stmt = |s: &str, exact| (s.to_string(), Vec::new(), exact);
+    let delete = stmt("delete from hematite_g where id = 1", true);
+    for mut db in [oracle(), pg(), my()] {
+        let d = db.dialect();
+        let _ = db.exec("drop table hematite_g", &[], 10);
+        db.exec("create table hematite_g (id int primary key)", &[], 10).unwrap();
+        for id in [1, 2] {
+            db.exec(&format!("insert into hematite_g values ({id})"), &[], 10).unwrap();
+        }
+        db.commit().unwrap();
+        let count = |db: &mut Box<dyn Db>| rows(db.exec("select count(*) from hematite_g", &[], 10).unwrap()).0.text(0, 0).to_string();
+        for commit in [false, true] {
+            db.set_autocommit(commit);
+            // the second change fails, so the first one does not stay either and can be saved again
+            let twice = stmt("insert into hematite_g values (2)", false);
+            crate::objview::apply_edits(db.as_mut(), &[delete.clone(), twice], commit).unwrap_err();
+            assert_eq!(count(&mut db), "2", "{d:?} {commit}");
+            let more = [delete.clone(), stmt("insert into hematite_g values (3)", false), stmt("insert into hematite_g values (4)", false)];
+            assert_eq!(crate::objview::apply_edits(db.as_mut(), &more, commit).unwrap().len(), 3);
+            assert_eq!(count(&mut db), "3", "{d:?} {commit}");
+            // in an open transaction they can still be rolled back, else they are committed
+            db.rollback().unwrap();
+            assert_eq!(count(&mut db), if commit { "3" } else { "2" }, "{d:?} {commit}");
+        }
+        // the rest of a result is gone once another statement ran
+        db.set_autocommit(false);
+        let (_, more, tag) = rows(db.exec("select id from hematite_g", &[], 1).unwrap());
+        assert!(more);
+        count(&mut db);
+        assert!(db.fetch(tag, 10).unwrap_err().msg.contains("Run the query again"));
+        db.rollback().unwrap();
+        db.exec("drop table hematite_g", &[], 10).unwrap();
+        db.commit().unwrap();
+    }
 }
 
 #[test]

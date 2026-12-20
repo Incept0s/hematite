@@ -46,6 +46,11 @@ pub struct DbError {
 }
 
 impl DbError {
+    /// A page was asked of a result whose cursor another statement took.
+    fn cursor_gone() -> Self {
+        Self::new("The other rows can no longer be fetched: another statement ran in this session. Run the query again to see them.")
+    }
+
     pub fn new(msg: impl Into<String>) -> Self {
         Self::at(msg.into(), None)
     }
@@ -447,6 +452,20 @@ impl Session {
     pub fn cancel(&self) {
         self.canceller.cancel();
     }
+}
+
+/// Run DDL on the browsing session. Where an open transaction holds the object it gives up after
+/// five seconds (Oracle does at once) instead of blocking the tree until that ends.
+pub fn exec_ddl(db: &mut dyn Db, sql: &str) -> R<Outcome> {
+    let (limit, reset) = match db.dialect() {
+        Dialect::Oracle => return db.exec(sql, &[], 1),
+        Dialect::Postgres => ("SET lock_timeout = '5s'", "RESET lock_timeout"),
+        Dialect::MySql => ("SET SESSION lock_wait_timeout = 5", "SET SESSION lock_wait_timeout = DEFAULT"),
+    };
+    db.exec(limit, &[], 1)?;
+    let r = db.exec(sql, &[], 1);
+    let _ = db.exec(reset, &[], 1);
+    r
 }
 
 /// Open a connection on the calling thread.

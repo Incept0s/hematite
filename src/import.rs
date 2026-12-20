@@ -329,7 +329,7 @@ impl ImportDlg {
                     ui.colored_label(theme::of(ui).err, e);
                 }
                 let Some(src) = &self.src else { return };
-                ui.label(format!("{} rows, {} columns", src.rows.len(), src.cols.len()));
+                ui.label(format!("{}, {}", crate::sql::count(src.rows.len(), "row"), crate::sql::count(src.cols.len(), "column")));
                 ui.separator();
                 ui.horizontal(|ui| {
                     theme::radio(ui, &mut self.new_table, true, "New table");
@@ -410,7 +410,7 @@ impl ImportDlg {
                         };
                     let p = theme::of(ui);
                     if running {
-                        ui.spinner();
+                        theme::spinner(ui);
                     } else if ui.add_enabled(ready, egui::Button::new(RichText::new("Import").color(p.on_accent)).fill(p.accent)).clicked() {
                         start = true;
                     }
@@ -477,7 +477,7 @@ impl ImportDlg {
             match r {
                 Ok(n) => {
                     let table = if self.new_table { self.table_name.trim().to_string() } else { self.target.clone() };
-                    st.toast(format!("Imported {n} rows into {table}."), ToastKind::Info);
+                    st.toast(format!("Imported {} into {table}.", crate::sql::count(n, "row")), ToastKind::Info);
                     st.live(&self.conn).tree.objects.remove(&(self.schema.clone(), ObjKind::Table));
                     self.finished = true;
                 }

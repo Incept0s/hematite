@@ -366,10 +366,10 @@ impl CompareView {
                     self.start(st);
                 }
                 if self.tasks.is_some() {
-                    ui.spinner();
+                    theme::spinner(ui);
                     ui.label(RichText::new("Reading both schemas…").color(p.muted));
                 } else if self.compared {
-                    let text = if self.items.is_empty() { "The schemas match.".to_string() } else { format!("{} differences", self.items.len()) };
+                    let text = if self.items.is_empty() { "The schemas match.".to_string() } else { crate::sql::count(self.items.len(), "difference") };
                     ui.label(RichText::new(text).color(p.muted));
                 }
             });

@@ -250,7 +250,7 @@ impl CopyDlg {
                             Step::Commit(t.run(&ctx, |db| db.commit()))
                         });
                     }
-                    Err(e) => self.fail(format!("After {} rows: {}", self.done, e.msg)),
+                    Err(e) => self.fail(format!("After {}: {}", crate::sql::count(self.done, "row"), e.msg)),
                 }
             }
             Some(Step::Fetch(t, tag)) => {
@@ -265,7 +265,7 @@ impl CopyDlg {
                 let Some(r) = t.poll() else { return };
                 match r {
                     Ok(()) => {
-                        let mut note = format!("Copied {} rows into {}.{}.", self.done, self.tgt_schema, self.tgt_name);
+                        let mut note = format!("Copied {} into {}.{}.", crate::sql::count(self.done, "row"), self.tgt_schema, self.tgt_name);
                         if !self.skipped.is_empty() {
                             note.push_str(&format!(" Binary columns left out: {}.", self.skipped.join(", ")));
                         }
@@ -317,8 +317,8 @@ impl CopyDlg {
             });
             if busy {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("{} rows copied", self.done));
+                    theme::spinner(ui);
+                    ui.label(format!("{} copied", crate::sql::count(self.done, "row")));
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }

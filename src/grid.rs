@@ -267,6 +267,11 @@ impl Grid {
         }
     }
 
+    /// Rows were changed, added or deleted and not saved.
+    pub fn unsaved(&self) -> bool {
+        self.edits.as_ref().is_some_and(|e| !e.is_empty())
+    }
+
     pub fn add_row(&mut self) {
         if self.edits.is_none() {
             return;
@@ -382,8 +387,7 @@ impl Grid {
             }
             self.scroll_to = Some(r);
         }
-        if enter && let Some((vr, c)) = self.cursor {
-            let r = self.order[vr];
+        if enter && let Some((vr, c)) = self.cursor && let Some(&r) = self.order.get(vr) {
             if self.edits.is_some() {
                 self.editing = Some((r, c, self.value(r, c).clone().unwrap_or_default(), true));
             } else {
@@ -474,12 +478,17 @@ impl Grid {
             let r = ui.max_rect().expand2(egui::vec2(pad, 0.0));
             // the panel colour, not the stripe colour, so the header never reads as a row
             ui.painter().rect_filled(r, 0.0, if graphite { ui.visuals().window_fill } else { ui.visuals().panel_fill });
-            ui.painter().hline(r.x_range(), r.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
+            // Graphite's cells have no margin below, the clip would halve the line
+            let y = if graphite { r.bottom() - 0.5 } else { r.bottom() };
+            ui.painter().hline(r.x_range(), y, ui.visuals().widgets.noninteractive.bg_stroke);
         };
         let table = tb.header(row_h + 4.0, |mut h| {
             h.col(|ui| {
                 header_bg(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new("#").color(p.muted)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let size = if graphite { 12.0 } else { 13.0 };
+                    ui.label(RichText::new("#").size(size).color(p.muted))
+                });
             });
             for c in hidden..ncols {
                 h.col(|ui| {
@@ -664,7 +673,10 @@ impl Grid {
             self.editing = None;
         } else if let Some((r, c, v)) = commit_edit {
             self.editing = None;
-            self.set_cell(r, c, v);
+            // leaving a NULL without typing does not make it an empty text
+            if v.as_deref().unwrap_or("") != self.value(r, c).as_deref().unwrap_or("") {
+                self.set_cell(r, c, v);
+            }
         }
         if let Some(c) = sort_click {
             self.sort = match self.sort {
@@ -683,8 +695,7 @@ impl Grid {
                     ui.ctx().copy_text(s);
                 }
                 MenuAction::View => {
-                    if let Some((vr, c)) = self.cursor {
-                        let r = self.order[vr];
+                    if let Some((vr, c)) = self.cursor && let Some(&r) = self.order.get(vr) {
                         self.viewer = Some((r, c, self.value(r, c).clone().unwrap_or_default()));
                     }
                 }
@@ -764,7 +775,7 @@ impl Grid {
                     if is_null {
                         ui.label(RichText::new(null_text).italics());
                     }
-                    ui.label(RichText::new(format!("{} characters", text.chars().count())).weak());
+                    ui.label(RichText::new(crate::sql::count(text.chars().count(), "character")).weak());
                 });
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     if editable {
@@ -839,7 +850,7 @@ impl ExportDlg {
         if let Some(r) = self.task.as_mut().and_then(|t| t.poll()) {
             self.task = None;
             return match r {
-                Ok(Some(p)) => ExportEvent::Done(format!("Exported {} rows to {}", grid.order.len(), p.display())),
+                Ok(Some(p)) => ExportEvent::Done(format!("Exported {} to {}", crate::sql::count(grid.order.len(), "row"), p.display())),
                 Ok(None) => ExportEvent::Open,
                 Err(e) => ExportEvent::Failed(e.msg),
             };
@@ -851,7 +862,7 @@ impl ExportDlg {
                 ev = ExportEvent::Close;
             }
             let more = if grid.more { " Only the rows fetched so far are exported; use Fetch all first for everything." } else { "" };
-            ui.label(RichText::new(format!("{} rows, with the current filter and sort.{more}", grid.order.len())).weak());
+            ui.label(RichText::new(format!("{}, with the current filter and sort.{more}", crate::sql::count(grid.order.len(), "row"))).weak());
             ui.add_space(8.0);
             for f in Format::ALL {
                 theme::radio(ui, &mut self.format, f, f.label());
@@ -860,7 +871,7 @@ impl ExportDlg {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.task.is_some() {
-                        ui.spinner();
+                        theme::spinner(ui);
                     } else if theme::primary(ui, "Save to file…").clicked() {
                         let bytes = grid.export_bytes(self.format, table, d);
                         let name = format!("export.{}", self.format.ext());
@@ -873,7 +884,7 @@ impl ExportDlg {
                     }
                     if ui.button("Copy").clicked() {
                         ui.ctx().copy_text(grid.export_text(self.format, table, d));
-                        ev = ExportEvent::Done(format!("Copied {} rows", grid.order.len()));
+                        ev = ExportEvent::Done(format!("Copied {}", crate::sql::count(grid.order.len(), "row")));
                     }
                     if ui.button("Cancel").clicked() {
                         ev = ExportEvent::Close;

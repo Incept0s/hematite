@@ -53,7 +53,9 @@ impl App {
         egui::Panel::top("g_top").exact_size(TOP_H).show_separator_line(false).frame(frame(0, 8)).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("g_status").exact_size(28.0).show_separator_line(false).frame(frame(16, 16)).show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                // centred, the dividers shorter than the bar
                 ui.add_space(5.0);
+                ui.spacing_mut().interact_size.y = 18.0;
                 self.status_bar(ui);
             });
         });
@@ -143,10 +145,8 @@ impl App {
         });
     }
 
-    fn new_worksheet(&mut self) {
+    pub(super) fn new_worksheet(&mut self) {
         let conn = self.active_conn().or_else(|| self.s.store.conns.first().map(|c| c.id.clone()));
-        // a worksheet's own session stays its own
-        let conn = conn.map(|c| store::base_id(&c).to_string());
         self.s.actions.push(Action::NewSheet { conn, text: String::new(), path: None });
     }
 
@@ -333,7 +333,7 @@ impl App {
             let mut own = conn.contains('#');
             let tip = "Run this worksheet in a database session of its own, with its own transaction. Commit or roll back first.";
             let r = ui.add_enabled_ui(!pending, |ui| theme::menu_toggle(ui, &mut own, "Own session", "")).inner;
-            if r.on_hover_text(tip).changed() {
+            if r.on_hover_text(tip).on_disabled_hover_text(tip).changed() {
                 w.toggle_own_session(s);
             }
         }
@@ -348,10 +348,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 0.0;
             self.conns_menu(ui);
             if icon_button(ui, icon::ARROWS_CLOCKWISE, "Reload all objects").clicked() {
-                for l in self.s.conns.values_mut() {
-                    l.tree.invalidate();
-                    l.names = None;
-                }
+                self.s.conns.values_mut().for_each(super::Live::reload);
             }
             if icon_button(ui, icon::PLUS, "New connection").clicked() {
                 self.open_conn_dialog(None);
@@ -366,7 +363,12 @@ impl App {
             ui.add(theme::line_edit(&mut self.s.tree_filter).hint_text(hint).margin(egui::Margin::symmetric(8, 6)).desired_width(w));
         });
         ui.add_space(8.0);
-        let shown = self.s.inspect.clone().filter(|(c, _)| self.s.main(c).is_some());
+        // a table that was dropped is gone from the list
+        let there = |c: &str, o: &ObjRef| match self.s.conns.get(c).and_then(|l| l.tree.objects.get(&(o.schema.clone(), o.kind))) {
+            Some(Load::Ready(v)) => v.iter().any(|(n, _)| *n == o.name),
+            _ => true,
+        };
+        let shown = self.s.inspect.clone().filter(|(c, o)| self.s.main(c).is_some() && there(c, o));
         if let Some((conn, obj)) = shown
             && ui.available_height() > INSPECTOR_MIN_H
         {
@@ -386,7 +388,10 @@ impl App {
                     ui.advance_cursor_after_rect(r);
                 });
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.conn_tree(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            // keeps its place when the panel under it comes or goes
+            ui.scope_builder(UiBuilder::new().scope_id(egui::Id::unique("g_tree")), |ui| self.conn_tree(ui));
+        });
     }
 
     /// Ctrl+K: tables, columns, connections, past queries and actions in one list.
@@ -447,7 +452,7 @@ impl App {
         match chosen.and_then(|i| hits.into_iter().nth(i)) {
             Some(h) => self.act(h.pick),
             None if !close => self.s.palette = Some(pal),
-            None => {}
+            None => self.focus_editor(),
         }
     }
 
@@ -464,7 +469,10 @@ impl App {
                 }
             }
             Pick::Open(conn, obj) => self.s.actions.push(Action::OpenObject { conn, obj }),
-            Pick::Insert(sql) => self.s.actions.push(Action::InsertText(format!("{sql};\n"))),
+            Pick::Insert(sql) => {
+                self.s.actions.push(Action::InsertText(crate::sql::terminated(&sql)));
+                self.focus_editor();
+            }
         }
     }
 
@@ -645,7 +653,7 @@ fn inspector(ui: &mut egui::Ui, st: &mut State, conn: &str, obj: &ObjRef) {
                     ui.add(egui::Label::new(RichText::new(e).color(p.err)).wrap());
                 }
                 _ => {
-                    ui.spinner();
+                    theme::spinner(ui);
                 }
             }
             if !out.is_empty() || !into.is_empty() {

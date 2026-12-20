@@ -269,7 +269,10 @@ fn row(
 ) -> (egui::Response, bool) {
     let sel_key = Id::unique("tree_selected");
     let mut open = ui.data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 26.0));
+    // an id of its own: one counted from the top changes when rows or the table panel come in,
+    // and takes the row's menu and the keyboard with it
+    let resp = ui.interact(rect, id.with("row"), Sense::click());
     ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<(Id, Id, usize)>>(Id::unique(ROWS)).push((id, resp.id, depth)));
     if resp.clicked() || resp.secondary_clicked() {
         // a clicked row takes the keyboard, so the arrow keys continue from it
@@ -413,7 +416,7 @@ fn message(ui: &mut egui::Ui, depth: usize, text: &str, color: Color32) {
 fn spinner_row(ui: &mut egui::Ui, depth: usize) {
     ui.horizontal(|ui| {
         ui.add_space(6.0 + depth as f32 * 16.0 + 38.0);
-        ui.spinner();
+        theme::spinner(ui);
     });
 }
 
@@ -471,8 +474,15 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
         if (resp.clicked() || take_flag(ui, KEY_OPEN, rid)) && open && !connected && !connecting {
             st.live(&id).then.push(Action::EnsureSheet(id.clone()));
             st.connect(&id);
+            let now = ui.input(|i| i.time); // not inside data_mut: both take the same lock
+            ui.data_mut(|dm| dm.insert_temp(rid.with("opening"), now));
         }
-        if resp.double_clicked() || take_flag(ui, ACTIVATE, rid) {
+        // the first click of a double click connected, and that opens a worksheet already
+        let opening = resp.double_clicked()
+            && ui.data(|dm| dm.get_temp::<f64>(rid.with("opening"))).is_some_and(|t| ui.input(|i| i.time) - t < 1.0);
+        if opening {
+            ui.data_mut(|dm| dm.insert_persisted(rid, true));
+        } else if resp.double_clicked() || take_flag(ui, ACTIVATE, rid) {
             ui.data_mut(|dm| dm.insert_persisted(rid, true));
             st.live(&id).then.push(Action::NewSheet { conn: Some(id.clone()), text: String::new(), path: None });
             if connected {
@@ -488,8 +498,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
                     st.actions.push(Action::NewSheet { conn: Some(id.clone()), text: String::new(), path: None });
                 }
                 if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
-                    st.live(&id).tree.invalidate();
-                    st.live(&id).names = None;
+                    st.live(&id).reload();
                 }
                 if ui.button(format!("{}  Reports", icon::CHART_BAR)).clicked() {
                     st.actions.push(Action::OpenReports(id.clone()));
@@ -517,9 +526,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, filter: &str) -> Option<Option<St
                 let _ = st.store.save_conns();
             }
             if ui.button(format!("{}  Delete…", icon::TRASH)).clicked() {
+                let open = st.conns.iter().any(|(c, l)| crate::store::base_id(c) == id && l.tx_pending);
+                let lost = if open { " Its uncommitted changes are rolled back." } else { "" };
                 st.confirm = Some(Confirm {
                     title: "Delete connection?".into(),
-                    text: format!("\"{name}\" and its saved password are removed. The database itself is not touched."),
+                    text: format!("\"{name}\" and its saved password are removed. The database itself is not touched.{lost}"),
                     code: String::new(),
                     buttons: vec![("Delete".into(), Action::DeleteConn(id.clone()), true)],
                 });
@@ -763,7 +774,7 @@ mod tests {
             ..Default::default()
         };
         let conns = [
-            crate::db::oracle::connect(&p(Dialect::Oracle, 1521, "FREEPDB1", "observer", "stars")).unwrap(),
+            crate::db::oracle::connect(&p(Dialect::Oracle, 1521, "FREEPDB1", "demo", "demo")).unwrap(),
             crate::db::pg::connect(&p(Dialect::Postgres, 5433, "admin", "admin", "admin")).unwrap(),
             crate::db::mysql::connect(&p(Dialect::MySql, 3307, "demo", "demo", "demo")).unwrap(),
         ];

@@ -74,6 +74,8 @@ pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind) {
             // horizontal guides only: vertical lines through every label are noise
             Plot::new(id)
                 .show_grid([false, true])
+                // Graphite's results are a sheet of their own already
+                .show_background(!crate::theme::graphite())
                 .legend(Legend::default())
                 .x_axis_formatter(move |m, _| if m.value.fract() == 0.0 { label_of(m.value) } else { String::new() })
                 .show(ui, |plot| {
@@ -117,7 +119,7 @@ fn pie(ui: &mut egui::Ui, t: &Table, vals: &[f64]) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
         let (c, r) = (rect.center(), size * 0.45);
         let mut a = -std::f32::consts::FRAC_PI_2;
-        let bg = ui.visuals().panel_fill;
+        let bg = ui.visuals().window_fill;
         for (i, (_, v)) in items.iter().enumerate() {
             let sweep = (*v / total) as f32 * std::f32::consts::TAU;
             let steps = ((sweep / 0.05).ceil() as usize).max(2);

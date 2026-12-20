@@ -357,7 +357,7 @@ impl Db for My {
     }
 
     fn fetch(&mut self, tag: u64, n: usize) -> R<(Vec<Vec<Cell>>, bool)> {
-        let Some(c) = self.cursor.as_ref().filter(|c| c.tag == tag) else { return Ok((Vec::new(), false)) };
+        let Some(c) = self.cursor.as_ref().filter(|c| c.tag == tag) else { return Err(DbError::cursor_gone()) };
         if c.more.send(n).is_err() {
             self.reclaim();
             return Ok((Vec::new(), false));

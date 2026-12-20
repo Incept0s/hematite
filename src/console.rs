@@ -131,7 +131,7 @@ impl ConsoleView {
                             self.download = Some(crate::db::Task::spawn(ui.ctx(), || crate::store::download_sqlcl().map_err(crate::db::DbError::new)));
                         }
                         if self.download.is_some() {
-                            ui.spinner();
+                            theme::spinner(ui);
                             ui.label("Downloading about 120 MB from oracle.com…");
                         }
                     });

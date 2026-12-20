@@ -479,7 +479,7 @@ impl ReportsView {
         ui.horizontal(|ui| {
             ui.heading(&title);
             if self.task.is_some() || self.text_task.is_some() {
-                ui.spinner();
+                theme::spinner(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
@@ -531,7 +531,7 @@ impl ReportsView {
         match act {
             Act::Kill => {
                 let sql = row.and_then(|r| kill_sql(d, &g.table, r));
-                if ui.add_enabled(sql.is_some(), egui::Button::new(format!("{}  End session", icon::X_CIRCLE))).on_hover_text("Select a session row first").clicked()
+                if ui.add_enabled(sql.is_some(), egui::Button::new(format!("{}  End session", icon::X_CIRCLE))).on_disabled_hover_text("Select a session row first").clicked()
                     && let Some(sql) = sql
                 {
                     st.confirm = Some(Confirm {
@@ -557,7 +557,7 @@ impl ReportsView {
             Act::Awr => {
                 let snaps: Vec<String> = g.selected_rows().iter().filter_map(|&r| col(&g.table, "SNAP_ID").map(|c| g.table.text(r, c).to_string())).collect();
                 let range = snaps.iter().filter_map(|s| s.parse::<i64>().ok()).fold(None, |acc: Option<(i64, i64)>, s| Some(acc.map_or((s, s), |(a, b)| (a.min(s), b.max(s)))));
-                if ui.add_enabled(range.is_some(), egui::Button::new(format!("{}  AWR report", icon::FILE_HTML))).on_hover_text("Select one snapshot (report from the one before) or a range").clicked()
+                if ui.add_enabled(range.is_some(), egui::Button::new(format!("{}  AWR report", icon::FILE_HTML))).on_disabled_hover_text("Select one snapshot (report from the one before) or a range").clicked()
                     && let Some((a, b)) = range
                     && let Some(s) = st.meta(&self.conn)
                 {
@@ -588,7 +588,7 @@ impl ReportsView {
             }
             Act::ApexExport => {
                 let app = row.and_then(|r| col(&g.table, "APPLICATION_ID").map(|c| g.table.text(r, c).to_string()));
-                if ui.add_enabled(app.is_some(), egui::Button::new(format!("{}  Export…", icon::EXPORT))).on_hover_text("Select an application row first").clicked()
+                if ui.add_enabled(app.is_some(), egui::Button::new(format!("{}  Export…", icon::EXPORT))).on_disabled_hover_text("Select an application row first").clicked()
                     && let Some(app) = app
                     && let Some(s) = st.meta(&self.conn)
                 {
@@ -618,7 +618,7 @@ impl ReportsView {
                             }
                             std::fs::write(&path, text).map_err(|e| DbError::new(format!("{}: {e}", path.display())))?;
                         }
-                        Ok(format!("Exported {} file(s) to {}", list.len(), dir.display()))
+                        Ok(format!("Exported {} to {}", sql::count(list.len(), "file"), dir.display()))
                     }));
                 }
             }
