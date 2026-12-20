@@ -1,6 +1,6 @@
 //! Look and feel: Inter and JetBrains Mono (bundled, so every desktop gets
 //! the same type), Phosphor icons, one rust accent (the app is named after an
-//! iron oxide), light and dark.
+//! iron oxide), light, dark and OLED (dark on pure black).
 
 use crate::store::{Design, Env, FontFace, FontPick, Settings, ThemePref};
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme, ThemePreference, Visuals};
@@ -37,6 +37,13 @@ pub fn graphite() -> bool {
     GRAPHITE.load(Ordering::Relaxed)
 }
 
+static OLED: AtomicBool = AtomicBool::new(false);
+
+/// The dark colours lie on pure black (Settings, Theme).
+fn oled() -> bool {
+    OLED.load(Ordering::Relaxed)
+}
+
 const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
@@ -61,7 +68,21 @@ pub struct Tone {
 }
 
 pub fn tone(dark: bool) -> Tone {
-    if dark {
+    if dark && oled() {
+        Tone {
+            ground: Color32::BLACK,
+            sheet: rgb(0x0D0C0B),
+            raised: rgb(0x211E1C),
+            line: rgb(0x2A2623),
+            edge: rgb(0x45403B),
+            band: rgb(0x181614),
+            text: rgb(0xCFC8C2),
+            strong: rgb(0xF0ECE8),
+            faint: rgb(0x8A817A),
+            blue: rgb(0x86B4DE),
+            bar: rgb(0x9A5A38),
+        }
+    } else if dark {
         Tone {
             ground: rgb(0x121110),
             sheet: rgb(0x1C1A18),
@@ -460,7 +481,9 @@ fn visuals(dark: bool) -> Visuals {
     let mut v = if dark { Visuals::dark() } else { Visuals::light() };
     let (panel, window, extreme, faint, line, text) = if graphite() {
         let t = tone(dark);
-        (t.ground, t.sheet, if dark { rgb(0x151312) } else { Color32::WHITE }, t.band, t.line, t.text)
+        (t.ground, t.sheet, if dark && oled() { Color32::BLACK } else if dark { rgb(0x151312) } else { Color32::WHITE }, t.band, t.line, t.text)
+    } else if dark && oled() {
+        (Color32::BLACK, rgb(0x0C0D0F), Color32::BLACK, rgb(0x121417), rgb(0x2A2E34), rgb(0xE6E8EB))
     } else if dark {
         (
             Color32::from_rgb(0x1A, 0x1C, 0x20),
@@ -593,6 +616,7 @@ pub fn hover_veil(ctx: &egui::Context) {
 
 pub fn apply(ctx: &egui::Context, s: &Settings) {
     GRAPHITE.store(s.design == Design::Graphite, Ordering::Relaxed);
+    OLED.store(s.theme == ThemePref::Oled, Ordering::Relaxed);
     ctx.replace_widget_theme::<egui::widget_style::ButtonStyle>(CalmHover);
     ctx.replace_widget_theme::<egui::widget_style::CheckboxStyle>(CalmHover);
     for theme in [Theme::Light, Theme::Dark] {
@@ -619,7 +643,7 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
     ctx.set_theme(match s.theme {
         ThemePref::System => ThemePreference::System,
         ThemePref::Light => ThemePreference::Light,
-        ThemePref::Dark => ThemePreference::Dark,
+        ThemePref::Dark | ThemePref::Oled => ThemePreference::Dark,
     });
 }
 
@@ -1020,6 +1044,18 @@ mod tests {
         assert_eq!(parse_buttons("appmenu:minimize,maximize,close"), (vec![], vec![Minimize, Maximize, Close]));
         assert_eq!(parse_buttons("close,minimize,maximize:appmenu"), (vec![Close, Minimize, Maximize], vec![]));
         assert_eq!(parse_buttons(":close"), (vec![], vec![Close]));
+    }
+
+    #[test]
+    fn oled_is_dark_on_pure_black() {
+        let ctx = egui::Context::default();
+        for design in [Design::Original, Design::Graphite] {
+            for (theme, black) in [(ThemePref::Dark, false), (ThemePref::Oled, true), (ThemePref::Dark, false)] {
+                apply(&ctx, &Settings { design, theme, ..Default::default() });
+                assert_eq!(ctx.options(|o| o.theme_preference), ThemePreference::Dark);
+                assert_eq!(ctx.style_of(Theme::Dark).visuals.panel_fill == Color32::BLACK, black, "{design:?} {theme:?}");
+            }
+        }
     }
 
     #[test]

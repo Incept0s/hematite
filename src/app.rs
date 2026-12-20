@@ -1021,9 +1021,9 @@ impl App {
         }
         ui.separator();
         let mut theme = self.s.store.settings.theme;
-        theme::radio(ui, &mut theme, ThemePref::System, "Follow system");
-        theme::radio(ui, &mut theme, ThemePref::Light, "Light");
-        theme::radio(ui, &mut theme, ThemePref::Dark, "Dark");
+        for t in ThemePref::ALL {
+            theme::radio(ui, &mut theme, t, t.label());
+        }
         if theme != self.s.store.settings.theme {
             self.s.store.settings.theme = theme;
             theme::apply(ui.ctx(), &self.s.store.settings);
@@ -1801,6 +1801,13 @@ impl App {
                     ui.add_enabled(false, egui::Button::selectable(false, "New design (coming in 0.4.0)"));
                 });
                 ui.end_row();
+                ui.label("Theme");
+                egui::ComboBox::from_id_salt("theme").selected_text(st.theme.label()).width(220.0).show_ui(ui, |ui| {
+                    for t in ThemePref::ALL {
+                        ui.selectable_value(&mut st.theme, t, t.label());
+                    }
+                });
+                ui.end_row();
                 ui.label("Rows per fetch");
                 ui.add(egui::DragValue::new(&mut st.fetch_size).range(10..=10_000));
                 ui.end_row();
@@ -1902,8 +1909,10 @@ impl App {
         if s == before {
             return;
         }
-        if s.design != before.design {
+        if (s.design, s.theme) != (before.design, before.theme) {
             theme::apply(ctx, s);
+        }
+        if s.design != before.design {
             self.s.palette = None;
         }
         // each design has its own weight of the icon font

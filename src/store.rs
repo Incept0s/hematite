@@ -148,6 +148,21 @@ pub enum ThemePref {
     System,
     Light,
     Dark,
+    /// Dark on pure black.
+    Oled,
+}
+
+impl ThemePref {
+    pub const ALL: [ThemePref; 4] = [ThemePref::System, ThemePref::Light, ThemePref::Dark, ThemePref::Oled];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePref::System => "Follow system",
+            ThemePref::Light => "Light",
+            ThemePref::Dark => "Dark",
+            ThemePref::Oled => "OLED",
+        }
+    }
 }
 
 /// How the window looks: colours, icons and layout.
