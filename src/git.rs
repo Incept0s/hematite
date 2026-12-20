@@ -37,13 +37,17 @@ fn parse_status(s: &str) -> Vec<(String, String)> {
 }
 
 struct Status {
+    /// The repository's top folder: the paths count from there.
+    root: PathBuf,
     branch: String,
     files: Vec<(String, String)>,
 }
 
 fn status(dir: &Path) -> R<Status> {
     let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|_| "(no commits yet)".into()).trim().to_string();
-    Ok(Status { branch, files: parse_status(&git(dir, &["status", "--porcelain=v1", "-z"])?) })
+    let root = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let files = parse_status(&git(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?);
+    Ok(Status { root: root.trim_end().into(), branch, files })
 }
 
 pub struct GitView {
@@ -54,6 +58,8 @@ pub struct GitView {
     selected: Option<usize>,
     diff: String,
     message: String,
+    /// The message on its way with a commit; comes back if that fails.
+    sent: String,
     load: Option<Task<Status>>,
     diff_task: Option<Task<String>>,
     action: Option<Task<String>>,
@@ -70,6 +76,7 @@ impl GitView {
             selected: None,
             diff: String::new(),
             message: String::new(),
+            sent: String::new(),
             load: None,
             diff_task: None,
             action: None,
@@ -97,12 +104,18 @@ impl GitView {
             match r {
                 Ok(s) => {
                     self.branch = s.branch;
+                    self.dir = s.root;
+                    let shown = self.selected.and_then(|i| self.files.get(i)).map(|f| f.1.clone());
                     // keep the ticks of files still changed
                     let old = std::mem::take(&mut self.files);
                     self.files = s.files.into_iter().map(|(c, p)| {
                         let tick = old.iter().find(|o| o.1 == p).is_none_or(|o| o.2);
                         (c, p, tick)
                     }).collect();
+                    self.selected = self.files.iter().position(|f| Some(&f.1) == shown.as_ref());
+                    if self.selected.is_none() {
+                        self.diff.clear();
+                    }
                     self.error = None;
                 }
                 Err(e) => self.error = Some(e.msg),
@@ -115,8 +128,16 @@ impl GitView {
         if let Some(r) = self.action.as_mut().and_then(|t| t.poll()) {
             self.action = None;
             match r {
-                Ok(m) => st.toast(if m.trim().is_empty() { "Done.".to_string() } else { m.lines().last().unwrap_or("").to_string() }, ToastKind::Info),
-                Err(e) => st.toast(e.msg, ToastKind::Error),
+                Ok(m) => {
+                    self.sent.clear();
+                    st.toast(if m.trim().is_empty() { "Done.".to_string() } else { m.lines().last().unwrap_or("").to_string() }, ToastKind::Info)
+                }
+                Err(e) => {
+                    if self.message.is_empty() {
+                        self.message = std::mem::take(&mut self.sent);
+                    }
+                    st.toast(e.msg, ToastKind::Error)
+                }
             }
             self.refresh(&ctx);
         }
@@ -127,7 +148,7 @@ impl GitView {
                 ui.label(RichText::new(format!("{}  {}", icon::GIT_BRANCH, self.branch)).font(crate::theme::semibold(13.0)).strong());
                 ui.label(RichText::new(self.dir.display().to_string()).color(p.muted));
                 if self.load.is_some() || busy {
-                    ui.spinner();
+                    theme::spinner(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_enabled(!busy, egui::Button::new(format!("{}  Push", icon::ARROW_UP))).clicked() {
@@ -187,7 +208,7 @@ impl GitView {
                 let ok = !busy && !picked.is_empty() && !self.message.trim().is_empty();
                 if ui.add_enabled(ok, egui::Button::new(RichText::new(format!("{}  Commit {}", icon::CHECK, picked.len())).color(p.on_accent)).fill(p.accent)).clicked() {
                     let msg = self.message.trim().to_string();
-                    self.message.clear();
+                    self.sent = std::mem::take(&mut self.message);
                     self.run(&ctx, move |d| {
                         let mut args = vec!["add", "--all", "--"];
                         args.extend(picked.iter().map(String::as_str));
@@ -240,6 +261,12 @@ mod tests {
         git(&dir, &["add", "--all", "--", "q.sql"]).unwrap();
         git(&dir, &["commit", "-q", "-m", "first", "--", "q.sql"]).unwrap();
         assert!(status(&dir).unwrap().files.is_empty());
+        // opened in a folder below: paths still count from the top
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/r.sql"), "select 2 from dual;\n").unwrap();
+        let s = status(&dir.join("sub")).unwrap();
+        assert_eq!(s.files, [("??".to_string(), "sub/r.sql".to_string())]);
+        assert!(s.root.join(&s.files[0].1).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

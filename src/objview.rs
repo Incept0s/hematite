@@ -96,9 +96,12 @@ fn value_expr(col: &Col, v: &Cell, d: Dialect, bind: &str, binds: &mut Vec<(Stri
     }
 }
 
+/// A statement, its binds, and whether it must hit exactly one row.
+type Edit = (String, Vec<(String, Option<String>)>, bool);
+
 /// DML for the pending edits of a grid whose first (hidden) column is the row
 /// id. For MySQL the id is the primary key `keys`, joined with NUL bytes.
-pub fn edit_statements(g: &Grid, d: Dialect, target: &str, keys: &[String]) -> Vec<(String, Vec<(String, Option<String>)>, bool)> {
+pub fn edit_statements(g: &Grid, d: Dialect, target: &str, keys: &[String]) -> Vec<Edit> {
     let Some(e) = g.edits.as_ref() else { return Vec::new() };
     let cols = &g.table.cols;
     let rid = |r: usize| g.table.text(r, 0).to_string();
@@ -159,9 +162,29 @@ pub fn edit_statements(g: &Grid, d: Dialect, target: &str, keys: &[String]) -> V
     out
 }
 
-/// Run the statements from [`edit_statements`]; an UPDATE or DELETE that
-/// does not hit exactly one row stops with an error.
-pub fn apply_edits(db: &mut dyn crate::db::Db, stmts: &[(String, Vec<(String, Option<String>)>, bool)]) -> crate::db::R<Vec<String>> {
+/// Run the statements from [`edit_statements`], all of them or none: with `commit` as a
+/// transaction of their own, else as a part of the open one.
+pub fn apply_edits(db: &mut dyn crate::db::Db, stmts: &[Edit], commit: bool) -> crate::db::R<Vec<String>> {
+    if commit {
+        db.set_autocommit(false);
+    } else {
+        db.exec("SAVEPOINT hematite_edits", &[], 1)?;
+    }
+    let r = run_edits(db, stmts);
+    let end = match (r.is_ok(), commit) {
+        (true, true) => db.commit(),
+        (false, true) => db.rollback(),
+        (true, false) => Ok(()),
+        (false, false) => db.exec("ROLLBACK TO SAVEPOINT hematite_edits", &[], 1).map(|_| ()),
+    };
+    if commit {
+        db.set_autocommit(true);
+    }
+    r.and_then(|msgs| end.map(|()| msgs))
+}
+
+/// An UPDATE or DELETE that does not hit exactly one row stops with an error.
+fn run_edits(db: &mut dyn crate::db::Db, stmts: &[Edit]) -> crate::db::R<Vec<String>> {
     let mut msgs = Vec::new();
     for (i, (sql, binds, exact)) in stmts.iter().enumerate() {
         match db.exec(sql, binds, 1)? {
@@ -242,6 +265,11 @@ impl ObjectView {
         }));
         self.data.requested = true;
         self.data.error = None;
+        // a page still on its way belongs to the old rows, whose cursor this query takes
+        (self.data.fetch, self.data.fetch_all) = (None, false);
+        if let Some(g) = self.data.grid.as_mut().filter(|g| g.more) {
+            (g.more, g.cut, g.fetching) = (false, true, false);
+        }
     }
 
     fn poll(&mut self, st: &mut State) {
@@ -279,7 +307,7 @@ impl ObjectView {
                     }
                     Err(e) => {
                         g.fetching = false;
-                        g.more = false;
+                        (g.more, g.cut) = (false, true);
                         st.toast(e.msg, ToastKind::Error);
                     }
                 }
@@ -289,12 +317,12 @@ impl ObjectView {
             self.data.save = None;
             match r {
                 Ok(msgs) => {
-                    let autocommit = st.conns.get(&self.conn).is_some_and(|l| l.autocommit);
-                    if !autocommit {
+                    let saved = st.conns.get(&self.conn).is_some_and(|l| l.commits_itself());
+                    if !saved {
                         st.live(&self.conn).tx_add(Some(msgs.len() as u64));
                     }
-                    let note = if autocommit { "" } else { " Commit to make them permanent." };
-                    st.toast(format!("{} change(s) saved.{note}", msgs.len()), ToastKind::Info);
+                    let note = if saved { "" } else { " Not committed yet." };
+                    st.toast(format!("{} saved.{note}", sql::count(msgs.len(), "change")), ToastKind::Info);
                     self.load_data(st);
                 }
                 Err(e) => st.toast(format!("Saving failed: {}", e.msg), ToastKind::Error),
@@ -329,7 +357,8 @@ impl ObjectView {
                             "CREATE OR REPLACE {} BODY {} AS\nEND;\n/\n",
                             self.obj.kind.oracle(),
                             sql::qualified(&self.obj.schema, &self.obj.name, self.d)
-                        )
+                        );
+                        c.orig = c.editor.text.clone();
                     }
                     Ok(text) => {
                         c.orig = text.clone();
@@ -342,10 +371,9 @@ impl ObjectView {
                 c.compile = None;
                 c.msg = Some(match r {
                     Ok(Outcome::Done(m)) => {
+                        // with errors too: the server keeps the text
+                        c.orig = c.editor.text.clone();
                         let ok = !m.contains("with errors");
-                        if ok {
-                            c.orig = c.editor.text.clone();
-                        }
                         (m, ok)
                     }
                     Ok(_) => ("Done.".into(), true),
@@ -407,7 +435,16 @@ impl ObjectView {
         }
     }
 
+    /// Changed rows or code that only this tab has.
+    pub fn unsaved(&self) -> bool {
+        self.data.grid.as_ref().is_some_and(Grid::unsaved) || self.code.iter().any(|c| c.loaded && c.editor.text != c.orig)
+    }
+
     fn refresh(&mut self, st: &mut State) {
+        if self.unsaved() {
+            st.toast("This tab has changes that are not saved. Save or undo them first.", ToastKind::Error);
+            return;
+        }
         self.infos.clear();
         self.ddl = None;
         for c in &mut self.code {
@@ -461,17 +498,19 @@ impl ObjectView {
         let mut apply = false;
         let mut save = false;
         ui.horizontal_wrapped(|ui| {
+            // a label that wraps as text would sit at the top of its row
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.label(RichText::new("WHERE").monospace().color(p.muted));
-            let r = ui.add(crate::theme::line_edit(&mut self.data.filter).hint_text("filter, e.g. id > 10").desired_width(190.0).font(egui::TextStyle::Monospace));
+            let r = ui.add(crate::theme::line_edit(&mut self.data.filter).hint_text("filter, e.g. id > 10").desired_width(165.0).font(egui::TextStyle::Monospace));
             apply |= theme::submitted(ui, &r);
             ui.label(RichText::new("ORDER BY").monospace().color(p.muted));
-            let r = ui.add(crate::theme::line_edit(&mut self.data.order).hint_text("e.g. 1 DESC").desired_width(110.0).font(egui::TextStyle::Monospace));
+            let r = ui.add(crate::theme::line_edit(&mut self.data.order).hint_text("e.g. 1 DESC").desired_width(95.0).font(egui::TextStyle::Monospace));
             apply |= theme::submitted(ui, &r);
             if ui.button(format!("{}  Apply", icon::FUNNEL)).on_hover_text("Run the query again (Enter)").clicked() {
                 apply = true;
             }
             if self.data.load.is_some() || self.data.save.is_some() {
-                ui.spinner();
+                theme::spinner(ui);
             }
             if let Some(g) = self.data.grid.as_mut() {
                 if can_edit {
@@ -499,15 +538,15 @@ impl ObjectView {
                 if pending {
                     ui.separator();
                     if ui.button(RichText::new(format!("{}  Commit", icon::CHECK)).color(p.warn)).clicked() {
-                        st.end_tx(&self.conn, true);
+                        st.end_tx_now(&self.conn, true);
                     }
                     if ui.button(format!("{}  Rollback", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
-                        st.end_tx(&self.conn, false);
+                        st.end_tx_now(&self.conn, false);
                         apply = true;
                     }
                 }
                 ui.separator();
-                ui.add(crate::theme::line_edit(&mut g.filter).hint_text(format!("{}  Find in rows", icon::MAGNIFYING_GLASS)).desired_width(130.0));
+                ui.add(crate::theme::line_edit(&mut g.filter).hint_text(format!("{}  Find in rows", icon::MAGNIFYING_GLASS)).desired_width(115.0));
                 ui.label(RichText::new(g.row_count_label()).color(p.muted));
                 if g.more && ui.add_enabled(self.data.fetch.is_none(), egui::Button::new("Fetch all")).clicked() {
                     self.data.fetch_all = true;
@@ -526,19 +565,21 @@ impl ObjectView {
             save = true;
         }
         if apply {
-            if self.data.grid.as_ref().and_then(|g| g.edits.as_ref()).is_some_and(|e| !e.is_empty()) {
+            if self.data.grid.as_ref().is_some_and(Grid::unsaved) {
                 st.toast("Save or revert your changes first.", ToastKind::Error);
             } else {
                 self.load_data(st);
             }
         }
         if save
+            && self.data.save.is_none()
             && let Some(g) = self.data.grid.as_ref()
             && let Some(s) = st.main(&self.conn)
         {
             let stmts = edit_statements(g, self.d, &self.target(), &self.data.keys);
             if !stmts.is_empty() {
-                self.data.save = Some(s.run(&st.ctx, move |db| apply_edits(db, &stmts)));
+                let commit = st.conns.get(&self.conn).is_some_and(|l| l.commits_itself());
+                self.data.save = Some(s.run(&st.ctx, move |db| apply_edits(db, &stmts, commit)));
             }
         }
         ui.separator();
@@ -585,7 +626,7 @@ impl ObjectView {
                 st.actions.push(a);
             }
             if c.load.is_some() || c.compile.is_some() {
-                ui.spinner();
+                theme::spinner(ui);
             }
             if let Some((m, ok)) = &c.msg {
                 let (g, color) = if *ok { (icon::CHECK_CIRCLE, p.ok) } else { (icon::WARNING_CIRCLE, p.err) };
@@ -598,6 +639,7 @@ impl ObjectView {
         let ctx = st.ctx.clone();
         if compile
             && c.loaded
+            && c.compile.is_none()
             && let Some(s) = st.meta(&self.conn)
         {
             let text = c.editor.text.clone();
@@ -666,7 +708,8 @@ impl ObjectView {
             return;
         }
         self.ensure_loaded(st);
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 10)).show(ui, |ui| {
+        let pad = egui::Margin { left: theme::CONTENT_PAD, right: theme::CONTENT_PAD, top: 10, bottom: 4 };
+        egui::Frame::new().inner_margin(pad).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::tree::kind_icon(self.obj.kind)).size(20.0).color(p.accent));
                 ui.vertical(|ui| {
@@ -717,7 +760,7 @@ impl ObjectView {
                     ui.label(RichText::new(e.as_str()).color(p.err));
                 }
                 _ => {
-                    ui.spinner();
+                    theme::spinner(ui);
                 }
             },
             VTab::Sql => match self.ddl.as_mut() {
@@ -728,7 +771,7 @@ impl ObjectView {
                     ui.label(RichText::new(e.as_str()).color(p.err));
                 }
                 _ => {
-                    ui.spinner();
+                    theme::spinner(ui);
                 }
             },
         });

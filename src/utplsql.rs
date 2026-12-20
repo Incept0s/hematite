@@ -71,7 +71,7 @@ impl TestDlg {
             }
             if self.task.is_some() {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    theme::spinner(ui);
                     ui.label("Running utPLSQL…");
                 });
             }

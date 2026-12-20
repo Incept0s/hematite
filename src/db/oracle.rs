@@ -254,9 +254,9 @@ impl Db for Ora {
     }
 
     fn fetch(&mut self, tag: u64, n: usize) -> R<(Vec<Vec<Cell>>, bool)> {
-        let Some((t, rs)) = self.cursor.as_mut() else { return Ok((Vec::new(), false)) };
+        let Some((t, rs)) = self.cursor.as_mut() else { return Err(DbError::cursor_gone()) };
         if *t != tag {
-            return Ok((Vec::new(), false));
+            return Err(DbError::cursor_gone());
         }
         let r = take(rs, n.max(1));
         if !matches!(r, Ok((_, true))) {

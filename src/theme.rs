@@ -28,6 +28,8 @@ pub struct Pal {
     pub changed: Color32,
     pub deleted: Color32,
     pub cell_sel: Color32,
+    /// Behind the statement that is running.
+    pub running: Color32,
 }
 
 static GRAPHITE: AtomicBool = AtomicBool::new(false);
@@ -42,6 +44,11 @@ static OLED: AtomicBool = AtomicBool::new(false);
 /// The dark colours lie on pure black (Settings, Theme).
 fn oled() -> bool {
     OLED.load(Ordering::Relaxed)
+}
+
+/// Light blue on paper, deep blue in the dark: code keeps 4.5:1 on it.
+fn running_tint(dark: bool) -> Color32 {
+    if dark { Color32::from_rgba_unmultiplied(0x2F, 0x7B, 0xFF, 52) } else { Color32::from_rgba_unmultiplied(0x4F, 0xA3, 0xFF, 48) }
 }
 
 const fn rgb(v: u32) -> Color32 {
@@ -123,9 +130,9 @@ fn graphite_pal(dark: bool) -> Pal {
         (rgb(0xB5481A), rgb(0x2F6B3A), rgb(0x85560A), rgb(0xB4232A))
     };
     let [on_accent, muted, keyword, string, comment, number, bind, function] = if dark {
-        [0x1F0F06, 0xA79E97, 0xDC9A70, 0xA9C48F, 0x857C75, 0x93BEDF, 0xE39AB8, 0xE9CF9A]
+        [0x1F0F06, 0xA79E97, 0xDC9A70, 0xA9C48F, 0x9E958E, 0x93BEDF, 0xE39AB8, 0xE9CF9A]
     } else {
-        [0xFFFFFF, 0x625A53, 0x9A4318, 0x4B6626, 0x736A62, 0x2B5F95, 0x9C3364, 0x735208]
+        [0xFFFFFF, 0x625A53, 0x9A4318, 0x4B6626, 0x6C635B, 0x2B5F95, 0x9C3364, 0x735208]
     }
     .map(rgb);
     Pal {
@@ -145,6 +152,7 @@ fn graphite_pal(dark: bool) -> Pal {
         changed: tint(warn, 34),
         deleted: tint(err, 34),
         cell_sel: tint(accent, if dark { 40 } else { 34 }),
+        running: running_tint(dark),
     }
 }
 
@@ -187,7 +195,7 @@ pub fn pal(dark: bool) -> Pal {
             muted: Color32::from_rgb(0x9A, 0xA1, 0xAB),
             keyword: Color32::from_rgb(0x7F, 0xAE, 0xF5),
             string: Color32::from_rgb(0xE6, 0xA8, 0x6E),
-            comment: Color32::from_rgb(0x84, 0x8C, 0x97),
+            comment: Color32::from_rgb(0x8B, 0x93, 0x9E),
             number: Color32::from_rgb(0x55, 0xC6, 0xB5),
             bind: Color32::from_rgb(0xF2, 0x8B, 0x8B),
             function: Color32::from_rgb(0x6C, 0xCB, 0xDF),
@@ -198,6 +206,7 @@ pub fn pal(dark: bool) -> Pal {
             changed: Color32::from_rgba_unmultiplied(0xE8, 0xB8, 0x4A, 34),
             deleted: Color32::from_rgba_unmultiplied(0xF2, 0x7B, 0x7B, 34),
             cell_sel: Color32::from_rgba_unmultiplied(0xE0, 0x7A, 0x45, 56),
+            running: running_tint(dark),
         }
     } else {
         Pal {
@@ -206,7 +215,7 @@ pub fn pal(dark: bool) -> Pal {
             muted: Color32::from_rgb(0x52, 0x5C, 0x6B),
             keyword: Color32::from_rgb(0x1E, 0x40, 0xAF),
             string: Color32::from_rgb(0x9A, 0x34, 0x12),
-            comment: Color32::from_rgb(0x64, 0x74, 0x8B),
+            comment: Color32::from_rgb(0x5B, 0x6B, 0x82),
             number: Color32::from_rgb(0x0F, 0x76, 0x6E),
             bind: Color32::from_rgb(0xB9, 0x1C, 0x1C),
             function: Color32::from_rgb(0x0E, 0x74, 0x90),
@@ -217,6 +226,7 @@ pub fn pal(dark: bool) -> Pal {
             changed: Color32::from_rgba_unmultiplied(0xD9, 0x9A, 0x06, 40),
             deleted: Color32::from_rgba_unmultiplied(0xB4, 0x23, 0x18, 30),
             cell_sel: Color32::from_rgba_unmultiplied(0xB7, 0x41, 0x0E, 58),
+            running: running_tint(dark),
         }
     }
 }
@@ -277,6 +287,14 @@ fn icon_font(design: Design) -> Vec<u8> {
     let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
     for i in 0..be16(&d, 4) {
         let rec = 12 + 16 * i;
+        if &d[rec..rec + 4] == b"hhea" {
+            // rows of 1.2 em instead of 1, or the lines of a paragraph touch
+            let (asc, desc) = (be32(&d, rec + 8) + 4, be32(&d, rec + 8) + 6);
+            let (a, b) = (be16(&d, asc) as i16, be16(&d, desc) as i16);
+            let lead = (a - b) / 10;
+            d[asc..asc + 2].copy_from_slice(&(a + lead).to_be_bytes());
+            d[desc..desc + 2].copy_from_slice(&(b - lead).to_be_bytes());
+        }
         if &d[rec..rec + 4] != b"cmap" {
             continue;
         }
@@ -301,10 +319,20 @@ fn icon_font(design: Design) -> Vec<u8> {
     d
 }
 
+/// The name of the icon font.
+const ICONS: &str = "phosphor";
 /// The family of [`semibold`] text.
 const SEMIBOLD: &str = "semibold";
 
-fn add_font(fonts: &mut FontDefinitions, name: &str, data: FontData, families: &[FontFamily]) {
+/// The icon font goes first, so it sets every row, with the baseline 0.4375 em below the
+/// middle. Icons are centred in that; capitals (0.727 em in Inter, 0.73 in JetBrains Mono)
+/// need this lift.
+const TEXT_LIFT: f32 = 0.727 / 2.0 - 0.4375;
+
+fn add_font(fonts: &mut FontDefinitions, name: &str, mut data: FontData, families: &[FontFamily]) {
+    if name != ICONS {
+        data.tweak.y_offset_factor = TEXT_LIFT;
+    }
     fonts.font_data.insert(name.into(), Arc::new(data));
     for fam in families {
         fonts.families.entry(fam.clone()).or_default().insert(0, name.into());
@@ -447,8 +475,8 @@ pub fn install_fonts(ctx: &egui::Context, s: &Settings) {
     if let Some(data) = s.ui_font.as_ref().and_then(|f| face_data(f.semibold.as_ref().unwrap_or(&f.regular), 600.0)) {
         add_font(&mut fonts, "picked-ui-semibold", data, std::slice::from_ref(&semibold));
     }
-    let icons = FontData::from_owned(icon_font(s.design)).tweak(egui::FontTweak { y_offset_factor: 0.1, ..Default::default() });
-    add_font(&mut fonts, "phosphor", icons, &[FontFamily::Proportional, FontFamily::Monospace, semibold]);
+    let icons = FontData::from_owned(icon_font(s.design));
+    add_font(&mut fonts, ICONS, icons, &[FontFamily::Proportional, FontFamily::Monospace, semibold]);
     ctx.set_fonts(fonts);
 }
 
@@ -633,6 +661,7 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
             st.spacing.item_spacing = egui::vec2(8.0, 6.0);
             st.spacing.button_padding = egui::vec2(10.0, 4.0);
             st.spacing.interact_size.y = 24.0;
+            st.spacing.icon_spacing = 6.0;
             st.spacing.menu_margin = egui::Margin::same(6);
             st.spacing.window_margin = egui::Margin::same(14);
             st.interaction.selectable_labels = false;
@@ -649,6 +678,11 @@ pub fn apply(ctx: &egui::Context, s: &Settings) {
 
 pub fn mono(size: f32) -> egui::FontId {
     egui::FontId::monospace(size)
+}
+
+/// A spinner as high as the text beside it (egui's own is as high as a button).
+pub fn spinner(ui: &mut egui::Ui) -> egui::Response {
+    ui.add(egui::Spinner::new().size(16.0))
 }
 
 /// A filled call-to-action button in the accent colour.
@@ -956,6 +990,11 @@ pub fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(CornerRadius::same(12))
 }
 
+/// Height left for what scrolls in a dialog, under its title and over its buttons.
+pub fn dialog_room(ctx: &egui::Context) -> f32 {
+    (ctx.content_rect().height() - 120.0).max(160.0)
+}
+
 /// The top of every dialog and window: the title on the left and a round close
 /// button in the frame's top-right corner. True when the close button was clicked.
 pub fn title_bar(ui: &mut egui::Ui, title: impl Into<egui::RichText>, closable: bool) -> bool {
@@ -1054,7 +1093,39 @@ mod tests {
                 apply(&ctx, &Settings { design, theme, ..Default::default() });
                 assert_eq!(ctx.options(|o| o.theme_preference), ThemePreference::Dark);
                 assert_eq!(ctx.style_of(Theme::Dark).visuals.panel_fill == Color32::BLACK, black, "{design:?} {theme:?}");
+                // code stays readable while it runs
+                for (dark, style) in [(true, Theme::Dark), (false, Theme::Light)] {
+                    let (p, v) = (pal(dark), ctx.style_of(style).visuals.clone());
+                    let ground = if graphite() { v.window_fill } else { v.extreme_bg_color }.blend(p.running);
+                    for (i, c) in [v.text_color(), p.keyword, p.string, p.comment, p.number, p.bind, p.function].into_iter().enumerate() {
+                        let light = |c: Color32| {
+                            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+                            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+                        };
+                        let ratio = (light(c) / light(ground)).max(light(ground) / light(c));
+                        assert!(ratio >= 4.5, "{design:?} {theme:?} dark {dark}, colour {i}: {ratio}");
+                    }
+                }
             }
+        }
+    }
+
+    #[test]
+    fn text_and_icons_sit_in_the_middle() {
+        for design in [Design::Original, Design::Graphite] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx, &Settings { design, ..Default::default() });
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                for font in [FontId::proportional(13.0), semibold(13.0), mono(13.0)] {
+                    for text in ["H", egui_phosphor::regular::PLUS] {
+                        let g = ui.painter().layout_no_wrap(text.into(), font.clone(), Color32::WHITE);
+                        assert_eq!(g.size().y.round(), 16.0);
+                        let off = g.mesh_bounds.center().y - g.rect.center().y;
+                        assert!(off.abs() <= 0.5, "{design:?} {font:?} {text:?}: {off}");
+                    }
+                }
+            });
+            out.textures_delta.clear();
         }
     }
 

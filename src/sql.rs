@@ -238,6 +238,12 @@ pub fn is_sqlplus(words: &[String]) -> bool {
     SQLPLUS.contains(&first.as_str())
 }
 
+/// A statement from the history as it goes back into a worksheet. Only PL/SQL
+/// keeps its last semicolon when split; it ends with a slash.
+pub fn terminated(sql: &str) -> String {
+    if sql.trim_end().ends_with(';') { format!("{sql}\n/\n") } else { format!("{sql};\n") }
+}
+
 /// Split a script into statements the way SQL Developer does: `;` ends SQL,
 /// a lone `/` line ends PL/SQL blocks, a blank line ends SQL outside
 /// parentheses, and SQL*Plus commands end at the line end.
@@ -491,7 +497,12 @@ pub fn dml_verb(stmt: &str, d: Dialect) -> Option<&'static str> {
 }
 
 pub fn rows_message(n: u64, verb: &str) -> String {
-    format!("{n} row{} {verb}.", if n == 1 { "" } else { "s" })
+    format!("{} {verb}.", count(n as usize, "row"))
+}
+
+/// "1 row", "2 rows".
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Quote an identifier only when it needs it.
@@ -786,6 +797,15 @@ mod tests {
     fn blank_line_inside_parens_does_not_split() {
         let s = "select *\nfrom (\n\nselect 1 from dual)";
         assert_eq!(texts(s, Dialect::Oracle), [s]);
+    }
+
+    #[test]
+    fn history_goes_back_as_one_statement() {
+        for sql in ["select 1 from dual", "begin\n  null;\nend;"] {
+            let text = terminated(sql);
+            let back: Vec<_> = split(&text, Dialect::Oracle).iter().map(|s| s.text(&text).to_string()).collect();
+            assert_eq!(back, [sql]);
+        }
     }
 
     #[test]

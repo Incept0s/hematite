@@ -91,7 +91,10 @@ fn model(cols: &Table, keys: &Table) -> (Vec<Entity>, Vec<(usize, usize, usize)>
             ents.push(Entity { name: t.clone(), cols: Vec::new(), pos: Pos2::ZERO });
             ents.len() - 1
         });
-        ents[i].cols.push(Col { name: cols.text(r, 1).into(), ty: cols.text(r, 2).to_lowercase(), pk: false, fk: false });
+        // PostgreSQL's long names by the short ones it takes as well
+        let ty = cols.text(r, 2).to_lowercase();
+        let ty = ty.replace(" without time zone", "").replace("timestamp with time zone", "timestamptz").replace("character varying", "varchar");
+        ents[i].cols.push(Col { name: cols.text(r, 1).into(), ty, pk: false, fk: false });
     }
     let mut edges = Vec::new();
     for r in 0..keys.rows.len() {
@@ -313,9 +316,9 @@ impl DiagramView {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}  {}", icon::GRAPH, self.schema)).font(crate::theme::semibold(13.0)).strong());
-                ui.label(RichText::new(format!("{} tables, {} relations", self.ents.len(), self.edges.len())).color(p.muted));
+                ui.label(RichText::new(format!("{}, {}", crate::sql::count(self.ents.len(), "table"), crate::sql::count(self.edges.len(), "relation"))).color(p.muted));
                 if self.load.is_some() {
-                    ui.spinner();
+                    theme::spinner(ui);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(format!("{}  Export SVG…", icon::EXPORT)).clicked() {
@@ -410,13 +413,18 @@ impl DiagramView {
             if z < 0.35 {
                 continue; // too small to read
             }
-            painter.text(head.left_center() + vec2(10.0 * z, 0.0), egui::Align2::LEFT_CENTER, &e.name, font(13.0), p.on_accent);
+            crate::tree::elided(&painter, head.left_center() + vec2(10.0 * z, 0.0), &e.name, font(13.0), p.on_accent, head.width() - 20.0 * z);
             for (k, c) in e.cols.iter().take(MAX_COLS).enumerate() {
                 let y = r.top() + (HEAD + LINE * (k as f32 + 0.5) + 3.0) * z;
                 let mark = if c.pk { icon::KEY } else if c.fk { icon::LINK } else { "" };
                 painter.text(pos2(r.left() + 8.0 * z, y), egui::Align2::LEFT_CENTER, mark, font(11.0), if c.pk { p.accent } else { p.muted });
-                painter.text(pos2(r.left() + 24.0 * z, y), egui::Align2::LEFT_CENTER, &c.name, font(12.0), ui.visuals().text_color());
-                painter.text(pos2(r.right() - 8.0 * z, y), egui::Align2::RIGHT_CENTER, &c.ty, mono(10.5), p.muted);
+                let name = crate::tree::elided(&painter, pos2(r.left() + 24.0 * z, y), &c.name, font(12.0), ui.visuals().text_color(), r.width() - 32.0 * z);
+                // the type gets what the name leaves
+                let right = r.right() - 8.0 * z;
+                let mut job = egui::text::LayoutJob::single_section(c.ty.clone(), egui::TextFormat::simple(mono(10.5), p.muted));
+                job.wrap = egui::text::TextWrapping::truncate_at_width((right - name.right() - 8.0 * z).max(0.0));
+                let g = painter.layout_job(job);
+                painter.galley(pos2(right - g.size().x, y - g.size().y / 2.0), g, p.muted);
             }
             if e.cols.len() > MAX_COLS {
                 let y = r.top() + (HEAD + LINE * (MAX_COLS as f32 + 0.5) + 3.0) * z;
@@ -444,11 +452,12 @@ mod tests {
 
     #[test]
     fn model_and_layout() {
-        let cols = t(&[&["DEPT", "DEPTNO", "NUMBER"], &["EMP", "EMPNO", "NUMBER"], &["EMP", "DEPTNO", "NUMBER"], &["LOG", "MSG", "VARCHAR2"]]);
+        let cols = t(&[&["DEPT", "DEPTNO", "NUMBER"], &["EMP", "EMPNO", "NUMBER"], &["EMP", "DEPTNO", "NUMBER"], &["LOG", "AT", "timestamp without time zone"]]);
         let keys = t(&[&["DEPT", "DEPTNO", "P", ""], &["EMP", "EMPNO", "P", ""], &["EMP", "DEPTNO", "R", "DEPT"]]);
         let (ents, edges) = model(&cols, &keys);
         assert_eq!(edges, [(1, 0, 1)]);
         assert!(ents[1].cols[1].fk && ents[1].cols[0].pk);
+        assert_eq!(ents[2].cols[0].ty, "timestamp");
         // related tables sit next to each other, the lonely one after them
         assert!(ents[0].pos.x != ents[1].pos.x);
         assert!(ents[2].pos.x > ents[0].pos.x.max(ents[1].pos.x));

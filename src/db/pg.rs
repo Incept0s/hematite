@@ -185,13 +185,40 @@ impl Pg {
         }
     }
 
-    fn exec_inner(&mut self, sql: &str, fetch: usize) -> R<Outcome> {
-        self.close_cursor();
-        let first = sql::leading_words(sql, Dialect::Postgres, 1).pop().unwrap_or_default();
-        let tx_control = matches!(first.as_str(), "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT");
-        if !self.autocommit && !self.in_tx && !tx_control {
+    fn begin(&mut self) -> R<()> {
+        if !self.in_tx {
             self.client.batch_execute("BEGIN")?;
             self.in_tx = true;
+        }
+        Ok(())
+    }
+
+    /// Run `f` in the open transaction; if it fails, only its own changes are undone,
+    /// as in Oracle and MySQL. PostgreSQL by itself gives up the whole transaction.
+    fn alone<T>(&mut self, savepoint: &str, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.client.batch_execute(&format!("SAVEPOINT {savepoint}"))?;
+        let r = f(self);
+        let end = if r.is_ok() { "RELEASE" } else { "ROLLBACK TO" };
+        let _ = self.client.batch_execute(&format!("{end} SAVEPOINT {savepoint}"));
+        r
+    }
+
+    /// COMMIT of a transaction that PostgreSQL gave up rolls back, and reports no error.
+    fn check_tx(&mut self) -> R<()> {
+        if self.in_tx && self.client.batch_execute("SELECT 1").is_err() {
+            self.client.batch_execute("ROLLBACK")?;
+            self.in_tx = false;
+            return Err(DbError::new("A statement in this transaction had failed, so PostgreSQL rolled all of it back."));
+        }
+        Ok(())
+    }
+
+    fn exec_inner(&mut self, sql: &str, fetch: usize) -> R<Outcome> {
+        self.close_cursor();
+        let mut words = sql::leading_words(sql, Dialect::Postgres, 2).into_iter();
+        let (first, second) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+        if matches!(first.as_str(), "COMMIT" | "END") {
+            self.check_tx()?;
         }
         match self.client.prepare(sql) {
             Ok(st) if !st.columns().is_empty() => {
@@ -214,10 +241,15 @@ impl Pg {
             Err(e) if e.as_db_error().is_some_and(|d| d.code().code() == "42601" && d.message().contains("multiple commands")) => {}
             Err(e) => return Err(e.into()),
         }
-        let (names, rows, n) = self.simple(sql)?;
+        let done = self.simple(sql);
+        if matches!(first.as_str(), "COMMIT" | "END") {
+            self.in_tx = false; // also when it failed
+        }
+        let (names, rows, n) = done?;
         match first.as_str() {
             "BEGIN" | "START" => self.in_tx = true,
-            "COMMIT" | "END" | "ROLLBACK" | "ABORT" => self.in_tx = false,
+            "ROLLBACK" if second == "TO" => {}
+            "ROLLBACK" | "ABORT" => self.in_tx = false,
             _ => {}
         }
         if !names.is_empty() {
@@ -254,7 +286,21 @@ impl Db for Pg {
             inlined = sql::inline_binds(sql, Dialect::Postgres, binds);
             &inlined
         };
-        self.exec_inner(sql, fetch.max(1)).map_err(|mut e| {
+        // savepoints of one's own would go with ours
+        let first = sql::leading_words(sql, Dialect::Postgres, 1).pop().unwrap_or_default();
+        let control = matches!(first.as_str(), "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE");
+        if !self.autocommit && first == "SAVEPOINT" {
+            self.close_cursor();
+            self.begin()?;
+        }
+        let r = if self.autocommit || control {
+            self.exec_inner(sql, fetch.max(1))
+        } else {
+            self.close_cursor();
+            self.begin()?;
+            self.alone("hematite_stmt", |pg| pg.exec_inner(sql, fetch.max(1)))
+        };
+        r.map_err(|mut e| {
             e.offset = e.offset.map(|c| sql.char_indices().nth(c).map_or(sql.len(), |(b, _)| b));
             e
         })
@@ -265,19 +311,13 @@ impl Db for Pg {
             return self.exec(sql, binds, fetch);
         }
         self.close_cursor();
-        if !self.in_tx {
-            self.client.batch_execute("BEGIN")?;
-            self.in_tx = true;
-        }
-        self.client.batch_execute("SAVEPOINT hematite_try")?;
-        let r = self.exec(sql, binds, fetch);
-        let _ = self.client.batch_execute(if r.is_ok() { "RELEASE SAVEPOINT hematite_try" } else { "ROLLBACK TO SAVEPOINT hematite_try" });
-        r
+        self.begin()?;
+        self.alone("hematite_try", |pg| pg.exec(sql, binds, fetch))
     }
 
     fn fetch(&mut self, tag: u64, n: usize) -> R<(Vec<Vec<Cell>>, bool)> {
         if self.cursor != Some(tag) {
-            return Ok((Vec::new(), false));
+            return Err(DbError::cursor_gone());
         }
         match self.simple(&format!("FETCH {} FROM hematite_cursor", n.max(1))) {
             Ok((_, rows, _)) => {
@@ -322,9 +362,9 @@ impl Db for Pg {
 
     fn commit(&mut self) -> R<()> {
         self.close_cursor();
-        self.client.batch_execute("COMMIT")?;
-        self.in_tx = false;
-        Ok(())
+        self.check_tx()?;
+        self.in_tx = false; // also when it fails, over a deferred constraint for one
+        Ok(self.client.batch_execute("COMMIT")?)
     }
 
     fn rollback(&mut self) -> R<()> {
@@ -349,7 +389,9 @@ impl Db for Pg {
     }
 
     fn explain(&mut self, sql: &str) -> R<Table> {
-        let (names, rows, _) = self.simple(&format!("EXPLAIN {sql}")).map_err(|mut e| {
+        let text = format!("EXPLAIN {sql}");
+        let plan = if self.in_tx { self.alone("hematite_stmt", |pg| pg.simple(&text)) } else { self.simple(&text) };
+        let (names, rows, _) = plan.map_err(|mut e| {
             e.offset = e.offset.and_then(|o| o.checked_sub("EXPLAIN ".len()));
             e
         })?;

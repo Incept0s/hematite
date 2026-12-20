@@ -86,6 +86,8 @@ pub struct Editor {
     /// Graphite: results beside their statements, and the lines Ctrl+Enter would run.
     pub marks: Vec<Mark>,
     pub stmt_lines: Option<(usize, usize)>,
+    /// First and last line of the statement that is running.
+    pub running: Option<(usize, usize)>,
     pub find: Option<Find>,
     pub completion: Option<Completion>,
     pub ghost: Option<Ghost>,
@@ -93,6 +95,8 @@ pub struct Editor {
     scroll_to: Option<usize>,
     /// Focus on the next frame: a widget clicked this frame takes focus after us.
     want_focus: bool,
+    /// The text changed from outside the text field (Format, a snippet, replace all).
+    pub touched: bool,
 }
 
 #[derive(Default)]
@@ -105,8 +109,9 @@ pub fn byte_of(s: &str, ch: usize) -> usize {
     s.char_indices().nth(ch).map_or(s.len(), |(b, _)| b)
 }
 
+/// Also for a `byte` inside a character: positions found before an edit may be off.
 pub fn char_of(s: &str, byte: usize) -> usize {
-    s[..byte.min(s.len())].chars().count()
+    s.char_indices().take_while(|(b, _)| *b < byte).count()
 }
 
 fn keywords() -> &'static (HashSet<&'static str>, HashSet<&'static str>) {
@@ -125,7 +130,7 @@ impl ComputerMut<(&str, Dialect, bool, u32, Color32), LayoutJob> for Highlighter
         let mut job = LayoutJob::default();
         for t in sql::tokenize(text, d) {
             let s = &text[t.start..t.end];
-            let mut fmt = TextFormat { font_id: font.clone(), color: fg, line_height: Some(font.size * if theme::graphite() { 1.6 } else { 1.45 }), ..Default::default() };
+            let mut fmt = TextFormat { font_id: font.clone(), color: fg, line_height: Some(line_height(font.size)), ..Default::default() };
             match t.kind {
                 Tok::Comment => {
                     fmt.color = p.comment;
@@ -155,6 +160,10 @@ fn highlighted(ctx: &egui::Context, text: &str, d: Dialect, dark: bool, size: f3
     ctx.memory_mut(|m| m.caches.cache::<Cache>().get((text, d, dark, size.to_bits(), fg)).clone())
 }
 
+fn line_height(font_size: f32) -> f32 {
+    font_size * if theme::graphite() { 1.6 } else { 1.45 }
+}
+
 fn mark_look(state: MarkState, p: &theme::Pal) -> (&'static str, Color32) {
     match state {
         MarkState::Done => (icon::CHECK, p.ok),
@@ -174,7 +183,7 @@ fn line_end(s: &str, byte: usize) -> usize {
 
 impl Editor {
     pub fn new(id: Id, text: String) -> Editor {
-        Editor { id, text, sel: (0, 0), error_lines: Vec::new(), marks: Vec::new(), stmt_lines: None, find: None, completion: None, ghost: None, set_sel: None, scroll_to: None, want_focus: false }
+        Editor { id, text, sel: (0, 0), error_lines: Vec::new(), marks: Vec::new(), stmt_lines: None, running: None, find: None, completion: None, ghost: None, set_sel: None, scroll_to: None, want_focus: false, touched: false }
     }
 
     pub fn cursor_byte(&self) -> usize {
@@ -201,6 +210,7 @@ impl Editor {
     /// Replace a byte range and put the cursor (as byte offset) somewhere.
     pub fn replace_bytes(&mut self, a: usize, b: usize, with: &str, sel_a: usize, sel_b: usize) {
         self.text.replace_range(a..b, with);
+        self.touched = true;
         self.select_bytes(sel_a, sel_b);
     }
 
@@ -382,6 +392,7 @@ impl Editor {
             }
         };
         f.status = format!("Replaced {n}");
+        self.touched |= n > 0;
         let c = self.text.len().min(self.cursor_byte());
         self.select_bytes(c, c);
     }
@@ -392,7 +403,8 @@ impl Editor {
         let Some(f) = self.find.as_mut() else { return };
         // in line with the toolbar above it
         let pad = egui::Margin { left: theme::CONTENT_PAD, right: theme::CONTENT_PAD, top: 0, bottom: 4 };
-        egui::Frame::new().inner_margin(pad).show(ui, |ui| ui.horizontal(|ui| {
+        egui::Frame::new().inner_margin(pad).show(ui, |ui| ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let r = ui.add(crate::theme::line_edit(&mut f.query).hint_text(format!("{}  Find", icon::MAGNIFYING_GLASS)).desired_width(200.0));
             if std::mem::take(&mut f.focus) {
                 r.request_focus();
@@ -422,7 +434,7 @@ impl Editor {
                 f.with_replace = true;
             }
             ui.label(RichText::new(&f.status).weak());
-            if ui.button(icon::X).on_hover_text("Close (Esc)").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) && r.has_focus()
+            if ui.button(icon::X).on_hover_text("Close (Esc)").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) && (r.has_focus() || r.lost_focus())
             {
                 close = true;
             }
@@ -460,8 +472,13 @@ impl Editor {
             self.find_bar(ui);
         }
         let ctx = ui.ctx().clone();
-        if std::mem::take(&mut self.want_focus) {
-            ctx.memory_mut(|m| m.request_focus(self.id));
+        if self.want_focus {
+            // egui keeps the focus from the editor for one more frame after a dialog closed
+            if ctx.memory(|m| m.top_modal_layer().is_none()) {
+                self.want_focus = false;
+                ctx.memory_mut(|m| m.request_focus(self.id));
+            }
+            ctx.request_repaint();
         }
         let focused = ctx.memory(|m| m.has_focus(self.id));
         let mut edited = false;
@@ -561,7 +578,7 @@ impl Editor {
         let marks = if graphite { self.marks.clone() } else { Vec::new() };
         let stmt_lines = self.stmt_lines.filter(|_| graphite);
         let ghosted = self.ghost.is_some();
-        let scroll = egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).show(ui, |ui| {
+        let scroll = egui::ScrollArea::both().id_salt(id.with("scroll")).auto_shrink([false, false]).min_scrolled_height(0.0).show(ui, |ui| {
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
                 let job = highlighted(ui.ctx(), buf.as_str(), d, dark, font_size, fg);
                 ui.fonts_mut(|f| f.layout_job(job))
@@ -586,48 +603,49 @@ impl Editor {
             // sticky: stays at the left edge while the text scrolls under it
             let gutter_rect = egui::Rect::from_min_max(egui::pos2(clip.left(), clip.top()), egui::pos2(clip.left() + gutter - 8.0, clip.bottom()));
             painter.rect_filled(gutter_rect, 0.0, if graphite { ui.visuals().window_fill } else { ui.visuals().faint_bg_color });
-            let code = painter.with_clip_rect(clip.with_min_x(gutter_rect.right()));
+            // notes end before the ticks at the right edge
+            let code = painter.with_clip_rect(clip.with_min_x(gutter_rect.right()).with_max_x(clip.right() - 14.0));
             let mut stmt_bar: Option<(f32, f32)> = None;
             let mut line = 0;
             let mut new_line = true;
             for row in &te.galley.rows {
                 let y = gpos.y + row.rect().min.y;
                 let this = if new_line { line } else { line - 1 };
+                // the row's full height (line spacing included), not the font's
+                let bottom = gpos.y + row.rect().max.y;
+                let visible = bottom >= clip.top() && y <= clip.bottom();
                 let error = error_lines.iter().find(|(l, _)| *l == this);
-                if let Some((_, msg)) = error
-                    && y + row_h >= clip.top()
-                    && y <= clip.bottom()
-                {
+                let failed = visible && (error.is_some() || marks.iter().any(|m| m.error.as_ref().is_some_and(|e| e.0 == this)));
+                let running = self.running.is_some_and(|(a, b)| (a..=b).contains(&this));
+                let tint = if failed {
                     // red, not the orange accent: that is the selection colour
-                    let tint = p.err.gamma_multiply(0.16);
-                    let split = clip.left() + gutter - 8.0;
-                    // the row's full height (line spacing included), not the font's
-                    let bottom = gpos.y + row.rect().max.y;
-                    let r = egui::Rect::from_min_max(egui::pos2(split, y), egui::pos2(clip.right(), bottom));
-                    tints.push(egui::Shape::rect_filled(r, 0.0, tint));
+                    Some(p.err.gamma_multiply(0.16))
+                } else if running {
+                    Some(p.running)
+                } else {
+                    (graphite && this == cursor_line).then_some(tone.band)
+                };
+                if let Some(tint) = tint.filter(|_| visible) {
+                    let split = gutter_rect.right();
+                    tints.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(split, y), egui::pos2(clip.right(), bottom)), 0.0, tint));
                     // the gutter part goes over the gutter's own fill, under the icon
                     painter.rect_filled(egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(split, bottom)), 0.0, tint);
-                    // the message after the line's last row, like VS Code's Error Lens
-                    if row.ends_with_newline || std::ptr::eq(row, te.galley.rows.last().unwrap()) {
-                        let at = egui::pos2(gpos.x + row.rect().max.x + 3.0 * char_w, gpos.y + row.rect().center().y);
-                        painter.text(at, egui::Align2::LEFT_CENTER, msg, font.clone(), p.err);
-                    }
+                }
+                // the message after the line's last row, like VS Code's Error Lens
+                if let Some((_, msg)) = error.filter(|_| visible)
+                    && (row.ends_with_newline || std::ptr::eq(row, te.galley.rows.last().unwrap()))
+                {
+                    let at = egui::pos2(gpos.x + row.rect().max.x + 3.0 * char_w, gpos.y + row.rect().center().y);
+                    painter.text(at, egui::Align2::LEFT_CENTER, msg, font.clone(), p.err);
                 }
                 if graphite {
-                    let bottom = gpos.y + row.rect().max.y;
                     if stmt_lines.is_some_and(|(a, b)| (a..=b).contains(&this)) {
                         stmt_bar = Some((stmt_bar.map_or(y, |b| b.0), bottom));
                     }
-                    if bottom >= clip.top() && y <= clip.bottom() {
-                        let failed = marks.iter().any(|m| m.error.as_ref().is_some_and(|e| e.0 == this));
-                        let tint = if failed { Some(p.err.gamma_multiply(0.16)) } else { (this == cursor_line).then_some(tone.band) };
-                        if let Some(tint) = tint {
-                            tints.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(gutter_rect.right(), y), egui::pos2(clip.right(), bottom)), 0.0, tint));
-                            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(gutter_rect.right(), bottom)), 0.0, tint);
-                        }
+                    if visible {
                         let cy = gpos.y + row.rect().center().y;
                         if new_line {
-                            let color = if failed { p.err } else if this == cursor_line { tone.strong } else { tone.faint.gamma_multiply(0.8) };
+                            let color = if failed { p.err } else if this == cursor_line { tone.strong } else if running { p.muted } else { tone.faint.gamma_multiply(0.8) };
                             painter.text(egui::pos2(gutter_rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, (this + 1).to_string(), font.clone(), color);
                             if let Some(m) = marks.iter().find(|m| m.lines.0 == this) {
                                 let (glyph, color) = mark_look(m.state, &p);
@@ -642,7 +660,7 @@ impl Editor {
                             code.text(at, egui::Align2::LEFT_CENTER, &m.text, egui::FontId::proportional(font_size * 0.9), mark_look(m.state, &p).1);
                         }
                     }
-                } else if new_line && y + row_h >= clip.top() && y <= clip.bottom() {
+                } else if new_line && visible {
                     let (text, color) = if error_lines.iter().any(|(l, _)| *l == line) {
                         (icon::WARNING_CIRCLE.to_string(), p.err)
                     } else if line == cursor_line {
@@ -701,7 +719,7 @@ impl Editor {
             self.completion = None;
         }
         let changed = te.response.changed();
-        out.changed = changed || edited || inserted;
+        out.changed = changed || edited || inserted || std::mem::take(&mut self.touched);
         // ghost text shrinks while the typing matches it and goes on anything else
         let c = self.cursor_byte();
         if let Some(g) = self.ghost.as_mut() {
@@ -722,7 +740,12 @@ impl Editor {
             let ci = self.text[..g.at].chars().count();
             let r = te.galley.pos_from_cursor(CCursor::new(ci)).translate(te.galley_pos.to_vec2());
             let painter = ui.painter_at(view);
-            let drawn = painter.text(r.left_center(), egui::Align2::LEFT_CENTER, &g.text, font.clone(), if graphite { tone.faint } else { p.muted });
+            // laid out like the code before it, so both stand on one line
+            let color = if graphite { tone.faint } else { p.muted };
+            let format = TextFormat { font_id: font.clone(), color, line_height: Some(line_height(font.size)), ..Default::default() };
+            let galley = painter.layout_job(LayoutJob::single_section(g.text.clone(), format));
+            let drawn = egui::Rect::from_min_size(r.left_top(), galley.size());
+            painter.galley(drawn.min, galley, color);
             if graphite && !g.text.contains('\n') {
                 theme::keycap_at(&painter, drawn.right_center() + egui::vec2(10.0, 0.0), "Tab", dark);
             }
@@ -760,7 +783,7 @@ impl Editor {
                 .show(&ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(220.0);
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                             for (i, item) in c.items.iter().enumerate() {
                                 let glyph = match item.kind {
                                     CompKind::Keyword => icon::TEXT_AA,
@@ -777,12 +800,13 @@ impl Editor {
                                     accept = Some(i);
                                 }
                             }
-                        });
+                        }));
                     });
                 });
             if let Some(i) = accept {
                 c.sel = i;
                 self.accept_completion();
+                self.touched = false;
                 out.changed = true;
                 self.focus();
             }
@@ -809,6 +833,11 @@ mod tests {
         e.sel = (0, 5);
         e.toggle_comment();
         assert_eq!(e.text, "select 1\n--   from dual");
+    }
+
+    #[test]
+    fn char_of_inside_a_character() {
+        assert_eq!([0, 1, 2, 3, 4, 9].map(|b| char_of("aöü", b)), [0, 1, 2, 2, 3, 3]);
     }
 
     #[test]

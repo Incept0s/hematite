@@ -441,7 +441,7 @@ impl DebugView {
                     }
                 }
                 if self.step.is_some() || self.connecting.is_some() {
-                    ui.spinner();
+                    theme::spinner(ui);
                 }
                 let status = match &self.stop {
                     Some(s) if s.terminated => "Finished".to_string(),

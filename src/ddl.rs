@@ -213,7 +213,7 @@ impl DdlDlg {
             self.run = None;
             match r {
                 Ok(n) => {
-                    st.toast(format!("{n} statement(s) ran."), ToastKind::Info);
+                    st.toast(format!("{} ran.", crate::sql::count(n, "statement")), ToastKind::Info);
                     let live = st.live(&self.conn);
                     live.tree.objects.remove(&(self.schema.clone(), self.form.kind()));
                     live.names = None;
@@ -226,6 +226,8 @@ impl DdlDlg {
         let (d, schema) = (self.d, self.schema.clone());
         let altering = self.orig.is_some();
         let stmts = statements(&self.form, d, &schema, self.orig.as_deref());
+        let (Form::Table { name, .. } | Form::View { name, .. } | Form::Index { name, .. } | Form::Sequence { name, .. }) = &self.form;
+        let named = !name.trim().is_empty();
         let mut open = true;
         let mut run = false;
         let title = match (&self.form, altering) {
@@ -236,7 +238,7 @@ impl DdlDlg {
             (Form::Sequence { .. }, _) => "New sequence",
         };
         theme::modal(("ddl", &self.conn), ctx).show(ctx, |ui| {
-            ui.set_width(680.0);
+            ui.set_width((ctx.content_rect().width() - 60.0).min(680.0));
             if theme::title_bar(ui, title, true) {
                 open = false;
             }
@@ -257,7 +259,9 @@ impl DdlDlg {
                         }
                     });
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    // less in a small window, so that the buttons stay in view
+                    let room = (theme::dialog_room(ctx) - 260.0).clamp(90.0, 240.0);
+                    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
                         egui::Grid::new(("ddl_cols", &self.conn)).num_columns(6).spacing([8.0, 4.0]).show(ui, |ui| {
                             for h in ["Column", "Type", "", "Null", "Default", "Key"] {
                                 ui.label(RichText::new(h).font(crate::theme::semibold(13.0)).strong());
@@ -267,8 +271,8 @@ impl DdlDlg {
                             for (i, c) in cols.iter_mut().enumerate() {
                                 // grids ignore desired_width, so fixed sizes
                                 let hint = if altering && i < self.orig.as_ref().map_or(0, Vec::len) { "(dropped)" } else { "" };
-                                ui.add_sized([170.0, 22.0], crate::theme::line_edit(&mut c.name).hint_text(hint));
-                                ui.add_sized([160.0, 22.0], crate::theme::line_edit(&mut c.ty));
+                                ui.add_sized([170.0, 24.0], crate::theme::line_edit(&mut c.name).hint_text(hint));
+                                ui.add_sized([160.0, 24.0], crate::theme::line_edit(&mut c.ty));
                                 ui.menu_button(egui_phosphor::bold::CARET_DOWN, |ui| {
                                     for t in types {
                                         if ui.button(*t).clicked() {
@@ -278,7 +282,7 @@ impl DdlDlg {
                                     }
                                 });
                                 theme::check(ui, &mut c.nullable, "");
-                                ui.add_sized([120.0, 22.0], crate::theme::line_edit(&mut c.default));
+                                ui.add_sized([120.0, 24.0], crate::theme::line_edit(&mut c.default));
                                 ui.add_enabled_ui(!altering, |ui| theme::check(ui, &mut c.pk, "PK"));
                                 ui.end_row();
                             }
@@ -349,8 +353,12 @@ impl DdlDlg {
                     let p = theme::of(ui);
                     let label = if altering { "Apply" } else { "Create" };
                     if busy {
-                        ui.spinner();
-                    } else if ui.add_enabled(!stmts.is_empty(), egui::Button::new(RichText::new(label).color(p.on_accent)).fill(p.accent)).clicked() {
+                        theme::spinner(ui);
+                    } else if ui
+                        .add_enabled(named && !stmts.is_empty(), egui::Button::new(RichText::new(label).color(p.on_accent)).fill(p.accent))
+                        .on_disabled_hover_text(if named { "Nothing changed" } else { "Enter a name first" })
+                        .clicked()
+                    {
                         run = true;
                     }
                     if ui.button("Copy SQL").clicked() {
@@ -373,7 +381,7 @@ impl DdlDlg {
                     // DDL commits by itself in Oracle and MySQL; PostgreSQL runs it in the session's mode
                     self.run = Some(s.run(&ctx, move |db| {
                         for (i, sql) in stmts.iter().enumerate() {
-                            db.exec(sql, &[], 1).map_err(|e| crate::db::DbError::new(format!("Statement {}: {}", i + 1, e.msg)))?;
+                            crate::db::exec_ddl(db, sql).map_err(|e| crate::db::DbError::new(format!("Statement {}: {}", i + 1, e.msg)))?;
                         }
                         Ok(stmts.len())
                     }));
