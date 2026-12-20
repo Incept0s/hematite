@@ -212,6 +212,15 @@ and the next run connects again.
 - **SQLcl console** for Oracle (Liquibase `lb`, `ddl` and the rest), when
   SQLcl is installed.
 
+### Design and theme
+
+**Settings → Design** has two window layouts. **Original** is the default.
+**Graphite** puts the connection in the top bar, finds tables, columns, past
+queries and actions with <kbd>Ctrl</kbd>+<kbd>K</kbd>, marks a connection as
+PROD, TEST, DEV or LAB, and shows results, errors and uncommitted changes beside
+their statement. Both come in light, dark and OLED (pure black), or follow the
+system.
+
 ### Updates
 
 Hematite looks for a new release when it starts and every 12 hours after. When
@@ -241,6 +250,7 @@ On macOS, <kbd>Cmd</kbd> takes the place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd> | New worksheet / open / save |
 | <kbd>F8</kbd> | SQL history |
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Show or hide the sidebar |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Find anything (Graphite design) |
 | <kbd>F5</kbd> <kbd>F10</kbd> <kbd>F11</kbd> <kbd>Shift</kbd>+<kbd>F11</kbd> | In the debugger: continue, step over, into, out |
 
 ## AI tools (MCP)
@@ -287,7 +297,7 @@ effects cannot change data.
   **Settings → Updates**; updates are downloaded only when you click
   **Update now**.
 - **Destructive actions ask first**: dropping objects, ending sessions, closing
-  with uncommitted changes. Schema compare scripts leave drops commented out.
+  with uncommitted or unsaved changes. Schema compare scripts leave drops commented out.
 
 Security issues: see [SECURITY.md](SECURITY.md).
 
@@ -381,7 +391,7 @@ Instant Client in `%LOCALAPPDATA%\Hematite`.
 
 ## Project status
 
-**0.3.0**. Built and tested against Oracle Database 23ai
+**0.3.1**. Built and tested against Oracle Database 23ai
 Free, PostgreSQL 18 and MySQL 8.4 on Fedora. The Windows and macOS builds are
 made and tested by CI and have not run on a real Windows PC or Mac yet. Intel
 Macs and ARM Windows are not built.
