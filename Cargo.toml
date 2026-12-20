@@ -1,6 +1,6 @@
 [package]
 name = "hematite"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "SQL workbench for Oracle, PostgreSQL and MySQL"
 repository = "https://github.com/Incept0s/hematite"

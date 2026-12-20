@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.1 (2026-12-20)
+
+New:
+
+* **Graphite, a second design** (Settings → Design; the original one stays the
+  default). The connection sits in the top bar, Ctrl+K finds tables, columns,
+  connections, past queries and actions, and each connection can be marked as
+  PROD, TEST, DEV or LAB. Results, errors and uncommitted changes stand beside
+  their statement, the selected table's columns and keys under the tree, and
+  the result grid has data bars, sum and average.
+* **OLED theme**: the dark theme on pure black, in both designs. The theme is
+  now in the settings too.
+* **The statement that is running** is highlighted in the editor.
+* A new icon.
+
+Transactions and saving:
+
+* Dropping or compiling an object from the tree no longer commits the open
+  transaction of your worksheets (Oracle and MySQL). It gives up after five
+  seconds when a transaction holds the object.
+* Edited rows are saved all or none. Before, a change that failed left the
+  earlier ones in place.
+* PostgreSQL with manual commit: a statement that fails undoes only itself, as
+  in Oracle and MySQL. Before, it ended the whole transaction, and the commit
+  after it still said "Commit complete."
+* A commit that fails is always reported, also when disconnecting or quitting,
+  and Hematite stays open then.
+* Uncommitted changes are noticed after notebook cells, autotrace,
+  `WITH … UPDATE` and your own `BEGIN`. Auto-commit cannot be turned on while
+  there are any.
+* Rows are fetched from and saved to the connection they came from, also after
+  the worksheet was switched to another one.
+* Changed rows, edited code and notebooks ask before they are lost when you
+  close a tab, refresh, run again or quit. Clearing the SQL history asks too.
+* A NULL cell stays NULL when you leave it without typing.
+
+Other fixes:
+
+* "Fetch all" says so when another statement has taken over the result, instead
+  of passing off a part of the rows as all of them.
+* Text and icons sit in the middle of buttons, fields and rows, and lines of
+  text have more room.
+* Settings, the connection form and the table editor fit small windows; the
+  result tabs no longer overlap their buttons.
+* Run shortcuts and Esc no longer reach behind an open dialog.
+* A double click on a connection opens one worksheet, not two.
+* A tab that opens scrolls into view when the tab bar is full.
+* "Disconnect all" asks for every connection with uncommitted changes.
+* Notebook cells run once the connection is there.
+* Git works from a folder inside the repository and keeps the message when a
+  commit fails.
+
 ## 0.3.0 (2026-12-18)
 
 * **Ghost text.** Right after `GROUP BY`, the select items without an
