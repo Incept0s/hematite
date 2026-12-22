@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.3.2 (2026-12-22)
+
+New:
+
+* **PDF viewer**: open a PDF with Ctrl+O and read it beside the code, or
+  switch it to the full page. Its text can be found and copied, and open PDFs
+  come back after a restart.
+* **Graphite**: the sidebar slides open and shut. Drag its edge far enough in and
+  it is gone, drag it back out from the icons and it returns.
+* **Schema compare** also finds keys, foreign keys, checks and, on MySQL,
+  indexes that differ, and its script changes them.
+* Charts can show or hide each column, and the data bars of a number column can
+  be turned off.
+* Completion quotes names that need it and knows tables written with their
+  schema. Find stays on the match while you type.
+* SQLcl console: the arrow keys bring back earlier commands, and a button
+  restarts it.
+* Debugger: breakpoints in several units, which can be removed while it is paused.
+
+Passwords and AI tools:
+
+* A password in a connection URL was written to `connections.json`. It now goes
+  to the keyring, also for connections you saved before.
+* The SQL history hides passwords (`IDENTIFIED BY …`, `PASSWORD '…'`). Entries
+  from before are cleaned at the first start.
+* MCP server: a second statement behind the one to explain could change data.
+  `explain` now takes a single query and runs in a read-only transaction, as
+  `query` does.
+* A password the database refused is asked for again. Leaving it blank in the
+  connection form keeps the saved one.
+
+Work that could get lost:
+
+* Choosing another connection for a worksheet with its own session asks before
+  that session's uncommitted changes are rolled back.
+* Quitting, or closing a tab, while a statement runs asks first.
+* "Update now" restarts Hematite the way you quit it: it asks about uncommitted
+  and unsaved changes, and you can call it off.
+* Saving a worksheet asks when its file was changed by another program.
+* PostgreSQL: an edit to a row of a partitioned table could also change a row
+  of another partition.
+* MySQL: editing a table keeps defaults that are empty or look like a number
+  (`''`, `'007'`), AUTO_INCREMENT, comments, collations, generated columns and
+  prefix indexes. A routine that does not compile no longer replaces the old one.
+* Saving edited rows refreshes only that result, saves the cell you are still
+  typing in, and leaves an untouched NULL alone.
+* A damaged `reports.json` is kept as a copy instead of being overwritten.
+
+Copy, import and export:
+
+* Copying a table within one kind of database keeps the column types. Between
+  kinds, time zones, the time of an Oracle `DATE`, Oracle's `FLOAT`,
+  `BINARY_FLOAT` and `BINARY_DOUBLE`, unsigned numbers and long text arrive
+  whole, and booleans can be copied to MySQL.
+* Text longer than 4000 bytes can be imported and copied into Oracle.
+* JSON keeps the order of the columns, all digits of a decimal, and both of two
+  columns with the same name. Long integers keep their digits in JSON and Excel.
+* Import reads UTF-16 and Windows-1252, keeps values such as `00123` as text,
+  and removes the new table when it fails.
+* "Copy as INSERT" and the export name the real table.
+
+Other fixes:
+
+* PostgreSQL: nested comments and `BEGIN ATOMIC` bodies stay one statement. The
+  DDL of a table shows identity and generated columns, and lists an index whose
+  name is also a constraint's in another schema.
+* MySQL: `5--3` is a sum, not a comment; autotrace shows the real error.
+* `EXEC` and Explain work with bind variables. The tree and completion follow
+  after DDL.
+* Notebooks: "Run all" stops at an error, and cells cannot be moved while they
+  run. Two Reports tabs no longer overwrite each other's queries.
+* Git: renamed and deleted files can be committed, and the diff refreshes.
+* Schema compare no longer mistakes part of a longer name for the schema.
+* Graphite: the buttons above a table's rows stay on one line in a narrow window.
+* Ctrl+N, Ctrl+O and Ctrl+W do nothing behind an open dialog.
+
 ## 0.3.1 (2026-12-20)
 
 New:

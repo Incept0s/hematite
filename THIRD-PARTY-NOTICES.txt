@@ -8196,7 +8196,7 @@ SOFTWARE.
 MIT License
 --------------------------------------------------------------------------------
 Used by:
-  hematite 0.3.1
+  hematite 0.3.2
 
 MIT License
 
