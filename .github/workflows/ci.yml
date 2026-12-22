@@ -9,8 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest often found no free machine; macos-15 is another pool
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # GitHub's Apple Silicon machines were often all taken; the Intel ones are another pool
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -21,10 +21,12 @@ jobs:
 
   macos-app:
     needs: test
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: scripts/macos-bundle.sh
       - uses: actions/upload-artifact@v4

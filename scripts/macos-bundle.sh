@@ -1,13 +1,15 @@
 #!/bin/sh
-# Build Hematite.app and Hematite.dmg on macOS (Apple Silicon). Run from the repo root.
+# Build Hematite.app and Hematite.dmg for Apple Silicon, on any Mac. Run from the repo root.
 set -eu
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-cargo build --release --locked
+target=aarch64-apple-darwin
+cargo build --release --locked --target $target
 out=target/macos
 app=$out/Hematite.app
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/hematite "$app/Contents/MacOS/hematite"
+cp target/$target/release/hematite "$app/Contents/MacOS/hematite"
+lipo "$app/Contents/MacOS/hematite" -verify_arch arm64
 cp LICENSE THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/"
 
 # icon set: 16..512 points at 1x and 2x
