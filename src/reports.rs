@@ -208,7 +208,7 @@ fn reports_path() -> std::path::PathBuf {
 }
 
 pub fn load_user() -> Vec<UserReport> {
-    std::fs::read_to_string(reports_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    crate::store::read_json(&reports_path())
 }
 
 fn save_user(list: &[UserReport]) -> Result<(), String> {
@@ -239,11 +239,14 @@ pub struct ReportsView {
     task: Option<Task<Table>>,
     error: Option<String>,
     chart: Option<ChartKind>,
+    /// Numeric columns left out of the chart.
+    chart_off: Vec<String>,
     text: Option<(String, String)>,
     text_task: Option<Task<(String, String)>>,
     note: Option<Task<String>>,
     user: Vec<UserReport>,
-    editing: Option<(Option<usize>, UserReport)>,
+    /// The report before the edit, none for a new one, and the form.
+    editing: Option<(Option<UserReport>, UserReport)>,
     dp: Option<DataPump>,
     /// Run as soon as the browsing session is open.
     waiting: bool,
@@ -274,6 +277,7 @@ impl ReportsView {
             task: None,
             error: None,
             chart: None,
+            chart_off: Vec::new(),
             text: None,
             text_task: None,
             note: None,
@@ -323,7 +327,7 @@ impl ReportsView {
         if let Some(r) = self.task.as_mut().and_then(|t| t.poll()) {
             self.task = None;
             match r {
-                Ok(t) => self.grid = Some(Grid::new(t, false, 0)),
+                Ok(t) => self.grid = Some(Grid::new(t.with_numbers(), false, 0)),
                 Err(e) => {
                     self.grid = None;
                     self.error = Some(e.msg);
@@ -375,7 +379,9 @@ impl ReportsView {
                             };
                             if resp.clicked() {
                                 self.sel = Some(Sel::Builtin(i));
+                                self.dp = None;
                                 self.grid = None;
+                                self.chart_off.clear();
                                 self.run(st);
                             }
                         }
@@ -387,13 +393,15 @@ impl ReportsView {
                         let resp = ui.add(egui::Button::selectable(self.sel == Some(Sel::User(i)), &self.user[i].name));
                         if resp.clicked() {
                             self.sel = Some(Sel::User(i));
+                            self.dp = None;
                             self.chart = self.user[i].chart;
                             self.grid = None;
+                            self.chart_off.clear();
                             self.run(st);
                         }
                         resp.context_menu(|ui| {
                             if ui.button(format!("{}  Edit", icon::PENCIL_SIMPLE)).clicked() {
-                                self.editing = Some((Some(i), self.user[i].clone()));
+                                self.editing = Some((Some(self.user[i].clone()), self.user[i].clone()));
                             }
                             if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
                                 delete = Some(i);
@@ -401,9 +409,8 @@ impl ReportsView {
                         });
                     }
                     if let Some(i) = delete {
-                        self.user.remove(i);
-                        self.sel = None;
-                        if let Err(e) = save_user(&self.user) {
+                        let gone = self.user[i].clone();
+                        if let Err(e) = self.change_user(Some(&gone), None) {
                             st.toast(e, ToastKind::Error);
                         }
                     }
@@ -417,10 +424,31 @@ impl ReportsView {
         });
     }
 
+    /// Replace, remove or add a report of the user's. The file is read again first:
+    /// another Reports tab may have changed it.
+    fn change_user(&mut self, old: Option<&UserReport>, new: Option<UserReport>) -> Result<(), String> {
+        let selected = match self.sel {
+            Some(Sel::User(i)) => self.user.get(i).cloned(),
+            _ => None,
+        };
+        let mut list = load_user();
+        match (old.and_then(|o| list.iter().position(|u| u == o)), new) {
+            (Some(i), Some(n)) => list[i] = n,
+            (Some(i), None) => _ = list.remove(i),
+            (None, Some(n)) => list.push(n),
+            (None, None) => {}
+        }
+        self.user = list;
+        if matches!(self.sel, Some(Sel::User(_))) {
+            self.sel = self.user.iter().position(|u| Some(u) == selected.as_ref()).map(Sel::User);
+        }
+        save_user(&self.user)
+    }
+
     fn detail(&mut self, ui: &mut egui::Ui, st: &mut State, d: Dialect) {
         let p = theme::of(ui);
-        if let Some((idx, r)) = self.editing.as_mut() {
-            ui.heading(if idx.is_some() { "Edit report" } else { "New report" });
+        if let Some((old, r)) = self.editing.as_mut() {
+            ui.heading(if old.is_some() { "Edit report" } else { "New report" });
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.add(crate::theme::line_edit(&mut r.name).desired_width(300.0));
@@ -434,32 +462,24 @@ impl ReportsView {
                     ui.selectable_value(&mut r.chart, Some(k), k.label());
                 }
             });
-            let mut close = false;
+            let (mut close, mut save) = (false, None);
             ui.horizontal(|ui| {
                 let ok = !r.name.trim().is_empty() && !r.sql.trim().is_empty();
                 if ui.add_enabled(ok, egui::Button::new(RichText::new("Save").color(p.on_accent)).fill(p.accent)).clicked() {
-                    let saved = r.clone();
-                    let i = match *idx {
-                        Some(i) => {
-                            self.user[i] = saved;
-                            i
-                        }
-                        None => {
-                            self.user.push(saved);
-                            self.user.len() - 1
-                        }
-                    };
-                    if let Err(e) = save_user(&self.user) {
-                        st.toast(e, ToastKind::Error);
-                    }
-                    self.sel = Some(Sel::User(i));
-                    self.chart = self.user[i].chart;
+                    save = Some((old.clone(), r.clone()));
                     close = true;
                 }
                 if ui.button("Cancel").clicked() {
                     close = true;
                 }
             });
+            if let Some((old, new)) = save {
+                if let Err(e) = self.change_user(old.as_ref(), Some(new.clone())) {
+                    st.toast(e, ToastKind::Error);
+                }
+                self.sel = self.user.iter().position(|u| *u == new).map(Sel::User);
+                self.chart = new.chart;
+            }
             if close {
                 self.editing = None;
                 self.run(st);
@@ -485,10 +505,10 @@ impl ReportsView {
                 if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE)).clicked() {
                     self.run(st);
                 }
-                ui.selectable_value(&mut self.chart, None, "Table");
                 for k in ChartKind::ALL.iter().rev() {
                     ui.selectable_value(&mut self.chart, Some(*k), k.label());
                 }
+                ui.selectable_value(&mut self.chart, None, "Table");
                 self.actions(ui, st, d, act);
             });
         });
@@ -516,7 +536,7 @@ impl ReportsView {
         let null = st.store.settings.null_text.clone();
         let font = st.store.settings.editor_font - 1.0;
         match (self.grid.as_mut(), self.chart) {
-            (Some(g), Some(kind)) => crate::chart::show(ui, &format!("report{}", self.id), &g.visible_table(1000), kind),
+            (Some(g), Some(kind)) => crate::chart::show(ui, &format!("report{}", self.id), &g.visible_table(1000), kind, &mut self.chart_off),
             (Some(g), None) => {
                 g.show(ui, &null, font);
             }

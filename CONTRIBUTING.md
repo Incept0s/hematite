@@ -65,6 +65,7 @@ tables, a package, debug rights, utPLSQL). Read a test before running it.
 | `src/import.rs`, `src/export.rs`, `src/copy.rs` | Data import, export, table copy |
 | `src/reports.rs`, `src/chart.rs`, `src/notebook.rs` | Reports, charts, notebooks |
 | `src/diagram.rs`, `src/diff.rs` | ER diagram, schema compare |
+| `src/pdf.rs` | PDF viewer |
 | `src/debugger.rs`, `src/utplsql.rs` | PL/SQL debugger, utPLSQL runner |
 | `src/git.rs`, `src/console.rs`, `src/mcp.rs` | Git panel, SQLcl console, MCP server |
 | `src/store.rs`, `src/theme.rs` | Config files and keyring, colours and shared widgets |

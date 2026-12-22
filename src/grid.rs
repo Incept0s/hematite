@@ -51,6 +51,11 @@ pub struct Grid {
     scroll_to: Option<usize>,
     /// Rows beyond these can no longer be fetched: another statement took the cursor.
     pub cut: bool,
+    /// Table name and dialect for "Copy as INSERT".
+    pub target: String,
+    pub dialect: Dialect,
+    /// The view opens a dialog for [`Action::Export`].
+    pub can_export: bool,
     /// Draw a bar behind each number (Graphite design); with the row count they were
     /// computed for, the largest value per column (0: no bars), and whether there is room.
     pub bars: bool,
@@ -95,6 +100,9 @@ impl Grid {
             viewer: None,
             scroll_to: None,
             cut: false,
+            target: "TABLE_NAME".into(),
+            dialect: Dialect::Oracle,
+            can_export: false,
             bars: false,
             bar_max: None,
             bar_room: None,
@@ -121,7 +129,8 @@ impl Grid {
     /// Number of selected cells, and sum and average when at least two of them are numbers.
     pub fn selection_stats(&self) -> Option<(usize, Option<(String, String)>)> {
         let (rows, cols) = self.selection()?;
-        let n = rows.clone().count() * cols.clone().count();
+        // a filter can leave fewer rows than were selected
+        let n = rows.clone().filter(|vr| *vr < self.order.len()).count() * cols.clone().count();
         // shortcut: no sum beyond 50000 cells, it is added up again every frame
         if !(2..=50_000).contains(&n) {
             return (n > 1).then_some((n, None));
@@ -221,7 +230,6 @@ impl Grid {
         s
     }
 
-    /// All rows (visible columns, filtered and sorted) for export.
     /// Visible columns and the first `limit` rows in display order, for charts.
     pub fn visible_table(&self, limit: usize) -> Table {
         let (cols, mut rows) = self.export_rows();
@@ -229,7 +237,13 @@ impl Grid {
         Table { cols, rows }
     }
 
-    /// Visible columns and rows in display order, without deleted rows.
+    /// Number of rows an export writes.
+    fn export_count(&self) -> usize {
+        let e = self.edits.as_ref();
+        self.order.iter().filter(|r| !e.is_some_and(|e| e.deleted.contains(r))).count()
+    }
+
+    /// Visible columns and rows in display order, without deleted rows (all rows, filtered and sorted).
     fn export_rows(&self) -> (Vec<Col>, Vec<Vec<Cell>>) {
         let cols: Vec<usize> = self.visible_cols().collect();
         let col_defs = cols.iter().map(|&c| self.table.cols[c].clone()).collect();
@@ -269,13 +283,27 @@ impl Grid {
 
     /// Rows were changed, added or deleted and not saved.
     pub fn unsaved(&self) -> bool {
-        self.edits.as_ref().is_some_and(|e| !e.is_empty())
+        self.edits.as_ref().is_some_and(|e| !e.is_empty() || self.typed())
+    }
+
+    /// The open cell editor holds something else than its cell.
+    fn typed(&self) -> bool {
+        self.editing.as_ref().is_some_and(|(r, c, buf, _)| buf != self.value(*r, *c).as_deref().unwrap_or(""))
+    }
+
+    /// Take over the value of an open cell editor, before saving.
+    pub fn commit_editing(&mut self) {
+        let typed = self.typed();
+        if let Some((r, c, buf, _)) = self.editing.take() && typed {
+            self.set_cell(r, c, Some(buf));
+        }
     }
 
     pub fn add_row(&mut self) {
         if self.edits.is_none() {
             return;
         }
+        self.filter.clear(); // it would hide the new row
         self.table.rows.push(vec![None; self.table.cols.len()]);
         let r = self.table.rows.len() - 1;
         self.edits.as_mut().unwrap().added.insert(r);
@@ -292,14 +320,41 @@ impl Grid {
     pub fn delete_selected(&mut self) {
         let rows = self.selected_rows();
         let Some(e) = self.edits.as_mut() else { return };
+        let mut added = Vec::new();
         for r in rows {
             if e.added.contains(&r) {
-                continue; // new rows are removed when the edit is reverted or saved
-            }
-            if !e.deleted.insert(r) {
+                added.push(r);
+            } else if !e.deleted.insert(r) {
                 e.deleted.remove(&r);
             }
         }
+        if !added.is_empty() {
+            self.drop_added(added);
+        }
+    }
+
+    /// Remove new rows that were never saved; the rows after them move up.
+    fn drop_added(&mut self, mut rows: Vec<usize>) {
+        let Some(e) = self.edits.as_mut() else { return };
+        rows.sort_unstable();
+        let up = |r: usize| r - rows.partition_point(|&x| x < r);
+        let kept = |r: &usize| rows.binary_search(r).is_err();
+        e.changed = e.changed.drain().filter(|((r, _), _)| kept(r)).map(|((r, c), v)| ((up(r), c), v)).collect();
+        e.deleted = e.deleted.drain().filter(kept).map(up).collect();
+        e.added = e.added.drain().filter(kept).map(up).collect();
+        for r in rows.iter().rev() {
+            self.table.rows.remove(*r);
+        }
+        self.reset_view();
+    }
+
+    fn reset_view(&mut self) {
+        self.editing = None;
+        self.viewer = None;
+        self.order_key = None;
+        self.anchor = None;
+        self.cursor = None;
+        self.ensure_order();
     }
 
     fn set_selected_null(&mut self) {
@@ -313,20 +368,24 @@ impl Grid {
         }
     }
 
+    /// The changes were saved: they become plain rows, read-only until the query runs again.
+    pub fn settle(&mut self) {
+        let Some(e) = self.edits.take() else { return };
+        for ((r, c), v) in e.changed {
+            self.table.rows[r][c] = v;
+        }
+        let mut r = 0..;
+        self.table.rows.retain(|_| !e.deleted.contains(&r.next().unwrap()));
+        self.reset_view();
+    }
+
     pub fn revert(&mut self) {
         if let Some(e) = self.edits.as_mut() {
-            let mut added: Vec<usize> = e.added.drain().collect();
-            added.sort_unstable_by(|a, b| b.cmp(a));
-            for r in added {
-                self.table.rows.remove(r);
-            }
             e.changed.clear();
             e.deleted.clear();
+            let added = e.added.iter().copied().collect();
+            self.drop_added(added);
         }
-        self.editing = None;
-        self.order_key = None;
-        self.anchor = None;
-        self.cursor = None;
     }
 
     pub fn row_count_label(&self) -> String {
@@ -410,26 +469,32 @@ impl Grid {
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         // characters of the longest value among the first rows
         let value_len = |c: usize| {
-            let len = |r: &Vec<Cell>| r.get(c).and_then(|v| v.as_deref()).map_or(null_text.len(), |v| v.lines().next().unwrap_or("").chars().count());
+            let len = |r: &Vec<Cell>| r.get(c).and_then(|v| v.as_deref()).map_or(null_text.chars().count(), |v| v.lines().next().unwrap_or("").chars().count());
             self.table.rows.iter().take(200).map(len).max().unwrap_or(0)
         };
         // Graphite's header has an icon in front of the name
         let extra = if graphite { 5 } else { 2 };
+        // a plan or a list of one column has the room
+        let most = if self.visible_cols().len() == 1 { 160 } else { 48 };
         let mut widths: Vec<f32> = self
             .visible_cols()
             .map(|c| {
                 let longest = value_len(c).max(self.table.cols[c].name.chars().count() + extra);
-                (longest.clamp(4, 48) as f32) * char_w + 18.0
+                (longest.clamp(4, most) as f32) * char_w + 18.0
             })
             .collect();
         // width of the numbers in front of the bars, per table column; 0 without bars
         let mut num_w = vec![0.0f32; self.table.cols.len()];
+        // columns whose bars were switched off, by upper-case name, for every result
+        let off_id = egui::Id::unique("grid_bars_off");
+        let off: Vec<String> = ui.data_mut(|d| d.get_persisted(off_id)).unwrap_or_default();
+        let mut bar_toggle: Option<String> = None;
         if graphite && self.bars {
             if self.bar_max.as_ref().is_none_or(|(rows, _)| *rows != self.table.rows.len()) {
                 self.bar_max = Some((self.table.rows.len(), self.bar_maxima()));
             }
             let max = &self.bar_max.as_ref().unwrap().1;
-            let barred: Vec<usize> = self.visible_cols().filter(|&c| max[c] > 0.0).collect();
+            let barred: Vec<usize> = self.visible_cols().filter(|&c| max[c] > 0.0 && !off.contains(&self.table.cols[c].name.to_uppercase())).collect();
             let full = |c: usize| value_len(c) as f32 * char_w + 24.0 + BAR_W;
             // bars only where they do not push columns out of view
             let total: f32 = self.visible_cols().zip(&widths).map(|(c, &w)| if barred.contains(&c) { w.max(full(c)) } else { w } + 18.0).sum();
@@ -446,6 +511,7 @@ impl Grid {
         let pad = if graphite { 9.0 } else { 4.0 };
         let digits = (n.max(1) as f32).log10().floor() + 1.0;
         let editable = self.edits.is_some();
+        let can_export = self.can_export;
         let mut clicked: Option<(usize, usize, bool)> = None;
         let mut double: Option<(usize, usize)> = None;
         let mut sort_click: Option<usize> = None;
@@ -511,11 +577,22 @@ impl Grid {
                     } else {
                         RichText::new(format!("{}{arrow}", col.name)).font(crate::theme::semibold(13.0)).strong().into()
                     };
+                    let has_bars = bar_max.get(c).is_some_and(|m| *m > 0.0);
+                    let hint = if has_bars { "Click to sort, right-click to show or hide its bars" } else { "Click to sort" };
                     let r = ui
                         .add(egui::Label::new(title).sense(Sense::click()).truncate())
-                        .on_hover_text(if col.ty.is_empty() { "Click to sort".to_string() } else { format!("{}\nClick to sort", col.ty) });
+                        .on_hover_text(if col.ty.is_empty() { hint.to_string() } else { format!("{}\n{hint}", col.ty) });
                     if r.clicked() {
                         sort_click = Some(c);
+                    }
+                    if has_bars {
+                        let name = col.name.to_uppercase();
+                        r.context_menu(|ui| {
+                            let text = if off.contains(&name) { format!("{}  Show bars", icon::CHART_BAR_HORIZONTAL) } else { format!("{}  Hide bars", icon::EYE_SLASH) };
+                            if ui.button(text).clicked() {
+                                bar_toggle = Some(name.clone());
+                            }
+                        });
                     }
                 });
             }
@@ -622,7 +699,7 @@ impl Grid {
                                 let at = egui::pos2(split + 12.0, full.center().y - 3.0);
                                 ui.painter().rect_filled(egui::Rect::from_min_size(at, egui::vec2((room * share).max(2.0), 6.0)), 1.5, tone.bar);
                             }
-                        } else if numeric && value.is_some() {
+                        } else if numeric {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(label));
                         } else {
                             ui.add(label);
@@ -638,7 +715,7 @@ impl Grid {
                         clicked = Some((vr, c, false));
                     }
                     resp.context_menu(|ui| {
-                        if let Some(a) = cell_menu(ui, editable) {
+                        if let Some(a) = cell_menu(ui, editable, can_export) {
                             menu_pick = Some(a);
                         }
                     });
@@ -648,6 +725,17 @@ impl Grid {
 
         // apply interactions after drawing
         self.editing = editing;
+        if let Some(name) = bar_toggle {
+            ui.data_mut(|d| {
+                let off: &mut Vec<String> = d.get_persisted_mut_or_default(off_id);
+                match off.iter().position(|n| *n == name) {
+                    Some(i) => _ = off.remove(i),
+                    None => off.push(name),
+                }
+            });
+            // the room for bars is measured again with the new set
+            self.bar_room = None;
+        }
         if let Some((vr, c, shift)) = clicked {
             self.focused = true;
             if c == usize::MAX {
@@ -691,7 +779,7 @@ impl Grid {
         if let Some(a) = menu_pick {
             match a {
                 MenuAction::Copy(fmt, headers) => {
-                    let s = self.copy_text(fmt, headers, "TABLE_NAME", Dialect::Oracle);
+                    let s = self.copy_text(fmt, headers, &self.target, self.dialect);
                     ui.ctx().copy_text(s);
                 }
                 MenuAction::View => {
@@ -711,7 +799,7 @@ impl Grid {
 
 }
 
-fn cell_menu(ui: &mut egui::Ui, editable: bool) -> Option<MenuAction> {
+fn cell_menu(ui: &mut egui::Ui, editable: bool, export: bool) -> Option<MenuAction> {
     let mut picked = None;
     {
         let mut pick = |ui: &mut egui::Ui, label: String, a: MenuAction| {
@@ -731,8 +819,10 @@ fn cell_menu(ui: &mut egui::Ui, editable: bool) -> Option<MenuAction> {
             pick(ui, format!("{}  Add row", icon::PLUS), MenuAction::Add);
             pick(ui, format!("{}  Delete or restore row", icon::TRASH), MenuAction::Delete);
         }
-        ui.separator();
-        pick(ui, format!("{}  Export…", icon::EXPORT), MenuAction::Export);
+        if export {
+            ui.separator();
+            pick(ui, format!("{}  Export…", icon::EXPORT), MenuAction::Export);
+        }
     }
     picked
 }
@@ -789,7 +879,10 @@ impl Grid {
             });
         if apply {
             let v = self.viewer.take().map(|(_, _, t)| t);
-            self.set_cell(r, c, v);
+            // an untouched NULL stays NULL
+            if v.as_deref().unwrap_or("") != self.value(r, c).as_deref().unwrap_or("") {
+                self.set_cell(r, c, v);
+            }
         } else if !open {
             self.viewer = None;
         }
@@ -850,7 +943,7 @@ impl ExportDlg {
         if let Some(r) = self.task.as_mut().and_then(|t| t.poll()) {
             self.task = None;
             return match r {
-                Ok(Some(p)) => ExportEvent::Done(format!("Exported {} to {}", crate::sql::count(grid.order.len(), "row"), p.display())),
+                Ok(Some(p)) => ExportEvent::Done(format!("Exported {} to {}", crate::sql::count(grid.export_count(), "row"), p.display())),
                 Ok(None) => ExportEvent::Open,
                 Err(e) => ExportEvent::Failed(e.msg),
             };
@@ -862,7 +955,7 @@ impl ExportDlg {
                 ev = ExportEvent::Close;
             }
             let more = if grid.more { " Only the rows fetched so far are exported; use Fetch all first for everything." } else { "" };
-            ui.label(RichText::new(format!("{}, with the current filter and sort.{more}", crate::sql::count(grid.order.len(), "row"))).weak());
+            ui.label(RichText::new(format!("{}, with the current filter and sort.{more}", crate::sql::count(grid.export_count(), "row"))).weak());
             ui.add_space(8.0);
             for f in Format::ALL {
                 theme::radio(ui, &mut self.format, f, f.label());
@@ -884,7 +977,7 @@ impl ExportDlg {
                     }
                     if ui.button("Copy").clicked() {
                         ui.ctx().copy_text(grid.export_text(self.format, table, d));
-                        ev = ExportEvent::Done(format!("Copied {}", crate::sql::count(grid.order.len(), "row")));
+                        ev = ExportEvent::Done(format!("Copied {}", crate::sql::count(grid.export_count(), "row")));
                     }
                     if ui.button("Cancel").clicked() {
                         ev = ExportEvent::Close;
@@ -930,5 +1023,36 @@ mod tests {
         assert_eq!(g.selection_stats(), Some((6, Some(("0.3".into(), "0.15".into())))));
         (g.anchor, g.cursor) = (Some((0, 1)), Some((1, 1)));
         assert_eq!(g.selection_stats(), Some((2, None)));
+    }
+
+    #[test]
+    fn new_rows_can_be_taken_out_again() {
+        let mut g = grid();
+        g.edits = Some(Edits::default());
+        g.filter = "graz".into();
+        g.add_row();
+        g.commit_editing();
+        assert_eq!((g.order.len(), g.unsaved()), (4, true));
+        g.append(vec![vec![Some("4".into()), None, None, None, None]], false);
+        g.ensure_order();
+        g.set_cell(4, 1, Some("Linz".into()));
+        (g.anchor, g.cursor) = (Some((3, 0)), Some((3, 0)));
+        g.delete_selected();
+        assert_eq!(g.table.rows.len(), 4);
+        assert_eq!(g.value(3, 1).as_deref(), Some("Linz"));
+        g.revert();
+        assert!(!g.unsaved());
+        // a value still in the editor counts and is taken over; leaving a NULL alone keeps it
+        g.editing = Some((2, 2, String::new(), false));
+        assert!(!g.unsaved());
+        g.editing = Some((0, 1, "Wien".into(), false));
+        assert!(g.unsaved());
+        g.commit_editing();
+        assert_eq!(g.value(0, 1).as_deref(), Some("Wien"));
+        (g.anchor, g.cursor) = (Some((1, 0)), Some((1, 0)));
+        g.delete_selected();
+        g.settle();
+        assert_eq!((g.table.rows.len(), g.unsaved()), (3, false));
+        assert_eq!((g.value(0, 1).as_deref(), g.value(1, 1).as_deref()), (Some("Wien"), Some("Treffen")));
     }
 }

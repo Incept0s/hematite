@@ -10,8 +10,27 @@ use egui::RichText;
 
 const PAGE: usize = 2000;
 
-/// The nearest column type on `to` for a type as the source catalog shows it.
-pub fn map_type(ty: &str, to: Dialect) -> String {
+/// Types that every database of the kind has, and that take their values as text. A type someone
+/// created may be missing in the target.
+fn built_in(base: &str, d: Dialect) -> bool {
+    match d {
+        Dialect::Oracle => ["varchar2", "nvarchar2", "char", "nchar", "number", "float", "binary_float", "binary_double", "date", "timestamp", "interval", "clob", "nclob", "json"].contains(&base),
+        Dialect::Postgres => [
+            "smallint", "integer", "bigint", "numeric", "real", "double", "boolean", "character", "varchar", "text", "name", "date", "time", "timestamp", "interval", "json", "jsonb",
+            "uuid", "inet", "cidr", "macaddr", "money", "bit", "xml", "tsvector", "point", "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange",
+        ]
+        .contains(&base.trim_end_matches("[]")),
+        Dialect::MySql => !["geometry", "point", "linestring", "polygon", "geom", "multi", "vector"].iter().any(|b| base.starts_with(b)),
+    }
+}
+
+/// A point in time with its offset; not "timestamp without time zone".
+fn zoned(t: &str) -> bool {
+    t.starts_with("timestamptz") || t.contains("with time zone") || t.contains("with local time zone")
+}
+
+/// The nearest column type on `to` for a type as the catalog of `from` shows it.
+pub fn map_type(ty: &str, from: Dialect, to: Dialect) -> String {
     let t = ty.trim().to_lowercase();
     // PostgreSQL spells some types in two words
     let base = match () {
@@ -20,6 +39,9 @@ pub fn map_type(ty: &str, to: Dialect) -> String {
         _ => t.split(['(', ' ']).next().unwrap_or(""),
     };
     let args = t.find('(').and_then(|i| t[i + 1..].split(')').next()).map(|a| a.replace(' ', ""));
+    if from == to && built_in(base, to) {
+        return ty.trim().to_string();
+    }
     let len = args.as_deref().and_then(|a| a.split(',').next()?.trim_end_matches("char").parse::<u32>().ok());
     use Dialect::*;
     let text = |n: Option<u32>| match (to, n) {
@@ -28,7 +50,17 @@ pub fn map_type(ty: &str, to: Dialect) -> String {
         (Postgres, Some(n)) => format!("varchar({n})"),
         (Postgres, None) => "text".into(),
         (MySql, Some(n)) if n <= 255 => format!("VARCHAR({n})"),
-        (MySql, _) => "TEXT".into(),
+        (MySql, Some(n)) if n <= 16_383 => "TEXT".into(), // 64 KB
+        (MySql, _) => "LONGTEXT".into(),
+    };
+    // unsigned numbers reach twice as far
+    let base = match base {
+        "smallint" if t.contains("unsigned") => "int",
+        "int" if t.contains("unsigned") => "bigint",
+        "bigint" if t.contains("unsigned") => return if to == Oracle { "NUMBER(20)".into() } else { "numeric(20)".into() },
+        // Oracle's has 38 decimal digits
+        "float" if from == Oracle => return if to == Postgres { "numeric".into() } else { "DOUBLE".into() },
+        b => b,
     };
     match base {
         "smallint" | "int2" | "tinyint" => if to == Oracle { "NUMBER(5)".into() } else { "SMALLINT".into() },
@@ -52,9 +84,11 @@ pub fn map_type(ty: &str, to: Dialect) -> String {
         "char" | "nchar" | "character" | "bpchar" => match to { Oracle => format!("CHAR({} CHAR)", len.unwrap_or(1)), _ => format!("CHAR({})", len.unwrap_or(1)) },
         "varchar" | "varchar2" | "nvarchar2" | "nvarchar" | "character varying" => text(len),
         "text" | "clob" | "nclob" | "mediumtext" | "longtext" | "tinytext" | "long" => text(None),
-        "date" if to == Oracle => "DATE".into(),
+        // Oracle's has a time of day
+        "date" if from == Oracle => if to == Postgres { "timestamp(0)".into() } else { "DATETIME".into() },
         "date" => "DATE".into(),
-        "datetime" | "timestamp" => match to { Oracle => "TIMESTAMP".into(), Postgres => "timestamp".into(), MySql => "DATETIME(6)".into() },
+        "timestamp" | "timestamptz" if zoned(&t) && to != MySql => if to == Oracle { "TIMESTAMP WITH TIME ZONE".into() } else { "timestamptz".into() },
+        "datetime" | "timestamp" | "timestamptz" => match to { Oracle => "TIMESTAMP".into(), Postgres => "timestamp".into(), MySql => "DATETIME(6)".into() },
         "time" => if to == Oracle { "VARCHAR2(20)".into() } else { "TIME".into() },
         "json" | "jsonb" => match to { Oracle => "CLOB".into(), Postgres => "jsonb".into(), MySql => "JSON".into() },
         "uuid" => if to == Oracle { "VARCHAR2(36)".into() } else if to == Postgres { "uuid".into() } else { "CHAR(36)".into() },
@@ -67,19 +101,26 @@ pub fn map_type(ty: &str, to: Dialect) -> String {
 /// Values that do not survive as plain text: binary data.
 fn binary(ty: &str) -> bool {
     let t = ty.to_lowercase();
-    ["blob", "bytea", "raw", "binary", "varbinary", "bfile", "longblob", "mediumblob", "tinyblob"].iter().any(|b| t.starts_with(b))
+    // BINARY_DOUBLE is a number
+    !t.starts_with("binary_") && ["blob", "bytea", "raw", "binary", "varbinary", "bfile", "longblob", "mediumblob", "tinyblob"].iter().any(|b| t.starts_with(b))
 }
 
 /// Source value in a form the target takes: booleans become 1/0.
 fn convert(v: Cell, src_ty: &str, to: Dialect) -> Cell {
     let v = v?;
     let t = src_ty.to_lowercase();
-    if (t == "boolean" || t == "bool") && to == Dialect::Oracle {
-        return Some(if matches!(v.as_str(), "t" | "true" | "1") { "1" } else { "0" }.into());
+    if (t == "boolean" || t == "bool") && to != Dialect::Postgres {
+        return Some(if matches!(v.to_lowercase().as_str(), "t" | "true" | "1") { "1" } else { "0" }.into());
     }
-    // timestamps with a zone offset lose it; the target types have none
-    if t.contains("with time zone") || t == "timestamptz" {
-        return Some(v.rsplit_once(['+', '-']).filter(|(a, _)| a.len() >= 19).map_or(v.clone(), |(a, _)| a.to_string()));
+    if zoned(&t) {
+        let split = v.rfind(['+', '-']).filter(|&i| i >= 19);
+        return Some(match (split, to) {
+            // no type there has an offset
+            (Some(i), Dialect::MySql) => v[..i].trim_end().to_string(),
+            // PostgreSQL shortens +02:00 to +02
+            (Some(i), Dialect::Oracle) => format!("{} {}{}", v[..i].trim_end(), &v[i..], if v[i..].contains(':') { "" } else { ":00" }),
+            _ => v,
+        });
     }
     Some(v)
 }
@@ -131,6 +172,10 @@ impl CopyDlg {
         }
     }
 
+    pub fn busy(&self) -> bool {
+        self.step.is_some()
+    }
+
     fn fail(&mut self, msg: String) {
         if let Some((_, t)) = &self.sessions {
             // nothing half-copied stays behind (a created table does, being DDL)
@@ -157,7 +202,7 @@ impl CopyDlg {
                     db.exec(sql, &[], 1)?;
                 }
                 for chunk in rows.chunks(batch) {
-                    db.exec(&crate::import::insert_sql(&target, &cols, chunk, d), &[], 1)?;
+                    crate::import::insert_rows(db, &target, &cols, chunk, d)?;
                 }
                 Ok(rows.len())
             }),
@@ -203,7 +248,7 @@ impl CopyDlg {
                 let Some(r) = t.poll() else { return };
                 match r {
                     Ok((src, first)) => {
-                        let Some(d) = self.sessions.as_ref().map(|(_, t)| t.dialect) else { return };
+                        let Some((from, d)) = self.sessions.as_ref().map(|(s, t)| (s.dialect, t.dialect)) else { return };
                         self.skipped = src.iter().filter(|c| binary(&c.ty)).map(|c| c.name.clone()).collect();
                         self.tgt_cols = src
                             .iter()
@@ -214,7 +259,7 @@ impl CopyDlg {
                                     Dialect::Postgres => c.name.to_lowercase(),
                                     Dialect::MySql => c.name.clone(),
                                 };
-                                let ty = map_type(&c.ty, d);
+                                let ty = map_type(&c.ty, from, d);
                                 Col { name, numeric: crate::import::numeric_type(&ty), ty }
                             })
                             .collect();
@@ -285,7 +330,7 @@ impl CopyDlg {
     /// Show the dialog; false once it is closed or the copy is done.
     pub fn ui(&mut self, ctx: &egui::Context, st: &mut State) -> bool {
         self.poll(st);
-        let busy = self.step.is_some();
+        let busy = self.busy();
         let mut open = true;
         let mut start = false;
         theme::modal(("copy", &self.obj.name), ctx).show(ctx, |ui| {
@@ -339,6 +384,9 @@ impl CopyDlg {
             });
         });
         if start {
+            for s in [&mut self.tgt_schema, &mut self.tgt_name] {
+                *s = s.trim().to_string();
+            }
             // two connections of its own: no open transaction or cursor of the user is touched
             match (st.params(&self.src_conn), st.params(&self.tgt_conn)) {
                 (Some(a), Some(b)) if st.main(&self.src_conn).is_some() && st.main(&self.tgt_conn).is_some() => {
@@ -364,74 +412,137 @@ impl CopyDlg {
 mod tests {
     use super::*;
 
-    /// The SQL a copy runs, MySQL into Oracle and PostgreSQL.
+    /// The SQL a copy runs, from each database into all three.
     #[test]
     #[ignore]
     fn live_cross_copy() {
         use crate::db::ConnectParams;
-        let p = |d, port, svc: &str, user: &str, pw: &str| ConnectParams {
-            dialect: Some(d),
-            host: "127.0.0.1".into(),
-            port,
-            service: svc.into(),
-            user: user.into(),
-            password: pw.into(),
-            ..Default::default()
+        let connect = |d| {
+            let (port, svc, user, pw) = match d {
+                Dialect::Oracle => (1521, "FREEPDB1", "scott", "tiger"),
+                Dialect::Postgres => (5433, "admin", "admin", "admin"),
+                Dialect::MySql => (3307, "demo", "demo", "demo"),
+            };
+            let p = ConnectParams { dialect: Some(d), host: "127.0.0.1".into(), port, service: svc.into(), user: user.into(), password: pw.into(), ..Default::default() };
+            crate::db::connect(&p).unwrap().db
         };
-        let mut src = crate::db::connect(&p(Dialect::MySql, 3307, "demo", "demo", "demo")).unwrap().db;
-        // its own source table: other live tests rebuild hematite_t in parallel
-        let _ = src.exec("DROP TABLE IF EXISTS hematite_copy_src", &[], 1);
-        src.exec("CREATE TABLE hematite_copy_src (id INT PRIMARY KEY, name VARCHAR(30), d DATETIME, b VARBINARY(4), j JSON, f DOUBLE)", &[], 1).unwrap();
-        src.exec("INSERT INTO hematite_copy_src VALUES (1, 'a', '2026-01-02 03:04:05', x'CAFE', '{\"n\": 1}', 0.5), (2, 'O''Neil', NULL, NULL, NULL, 2)", &[], 1).unwrap();
-        let obj = ObjRef { kind: ObjKind::Table, schema: "demo".into(), name: "hematite_copy_src".into() };
-        let info = src.info(&obj, InfoTab::Columns).unwrap();
-        let cols: Vec<Col> = (0..info.rows.len()).map(|r| Col { name: info.text(r, 0).into(), ty: info.text(r, 1).into(), numeric: false }).collect();
-        let Outcome::Rows { table, .. } = src.exec("SELECT * FROM demo.hematite_copy_src", &[], 100_000).unwrap() else { panic!() };
-        for (d, params, schema) in [
-            (Dialect::Oracle, p(Dialect::Oracle, 1521, "FREEPDB1", "scott", "tiger"), "SCOTT"),
-            (Dialect::Postgres, p(Dialect::Postgres, 5433, "admin", "admin", "admin"), "public"),
-        ] {
-            let mut db = crate::db::connect(&params).unwrap().db;
-            let name = if d == Dialect::Oracle { "HEMATITE_COPY" } else { "hematite_copy" };
-            let target = sql::qualified(schema, name, d);
-            let _ = db.exec(&format!("DROP TABLE {target}"), &[], 1);
-            let keep: Vec<usize> = (0..cols.len()).filter(|&i| !binary(&cols[i].ty)).collect();
-            let tcols: Vec<Col> = keep
-                .iter()
-                .map(|&i| {
-                    let ty = map_type(&cols[i].ty, d);
-                    let n = if d == Dialect::Oracle { cols[i].name.to_uppercase() } else { cols[i].name.clone() };
-                    Col { name: n, numeric: crate::import::numeric_type(&ty), ty }
-                })
-                .collect();
-            let defs: Vec<String> = tcols.iter().map(|c| format!("{} {}", sql::ident(&c.name, d), c.ty)).collect();
-            db.exec(&format!("CREATE TABLE {target} ({})", defs.join(", ")), &[], 1).unwrap_or_else(|e| panic!("{d:?}: {}", e.msg));
-            let rows: Vec<Vec<Cell>> = table.rows.iter().map(|r| keep.iter().map(|&i| convert(r[i].clone(), &cols[i].ty, d)).collect()).collect();
-            for chunk in rows.chunks(100) {
-                db.exec(&crate::import::insert_sql(&target, &tcols, chunk, d), &[], 1).unwrap_or_else(|e| panic!("{d:?}: {}", e.msg));
+        let long = "x".repeat(70_000);
+        // its own source tables: other live tests rebuild hematite_t in parallel
+        let sources = [
+            (Dialect::MySql, "demo", "hematite_copy_src",
+             "id INT PRIMARY KEY, name VARCHAR(30), d DATETIME, b VARBINARY(4), j JSON, f DOUBLE, u INT UNSIGNED, bu BIGINT UNSIGNED, e ENUM('a', 'point', '1'), t LONGTEXT, y TINYINT(1)",
+             vec!["1, 'a', '2026-01-02 03:04:05', x'CAFE', '{\"n\": 1}', 0.5, 4294967295, 18446744073709551615, '1', REPEAT('x', 70000), 1", "2, 'O''Neil', NULL, NULL, NULL, 2, 0, 0, 'a', NULL, 0"]),
+            (Dialect::Postgres, "public", "hematite_copy_src",
+             "id int PRIMARY KEY, name varchar(30), b bytea, z timestamptz, i interval, a int[], n numeric, t text, ok boolean, u uuid, r real",
+             vec!["1, 'a', NULL, '2026-01-02 03:04:05.25+02', '1 day 02:00', '{1,2}', 0.12345678901234567890123, repeat('x', 70000), true, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1.5", "2, NULL, NULL, '2026-01-02 03:04:05+00', NULL, NULL, 2, NULL, false, NULL, NULL"]),
+            (Dialect::Oracle, "SCOTT", "HEMATITE_COPY_SRC",
+             "ID NUMBER PRIMARY KEY, NAME VARCHAR2(30), F FLOAT, Z TIMESTAMP(3) WITH TIME ZONE, L TIMESTAMP WITH LOCAL TIME ZONE, I INTERVAL DAY TO SECOND, T CLOB, D DATE, B BINARY_DOUBLE, R RAW(4)",
+             vec!["1, 'a', 0.12345678901234567890123, TIMESTAMP '2026-01-02 03:04:05.25 +02:00', TIMESTAMP '2026-01-02 03:04:05', INTERVAL '1 02:00:00' DAY TO SECOND, (SELECT XMLAGG(XMLELEMENT(E, RPAD('x', 3500, 'x')).EXTRACT('//text()')).GETCLOBVAL() FROM dual CONNECT BY LEVEL <= 20), TIMESTAMP '2026-01-02 03:04:05', 1.5, NULL", "2, NULL, NULL, TIMESTAMP '2026-01-02 03:04:05 +00:00', NULL, NULL, NULL, NULL, NULL, NULL"]),
+        ];
+        for (from, schema, name, defs, rows) in sources {
+            let mut src = connect(from);
+            let source = sql::qualified(schema, name, from);
+            let _ = src.exec(&format!("DROP TABLE {source}"), &[], 1);
+            src.exec(&format!("CREATE TABLE {source} ({defs})"), &[], 1).unwrap_or_else(|e| panic!("{from:?}: {}", e.msg));
+            for r in rows {
+                src.exec(&format!("INSERT INTO {source} VALUES ({r})"), &[], 1).unwrap_or_else(|e| panic!("{from:?}: {}", e.msg));
             }
-            db.commit().unwrap();
-            let n = db.query(&format!("SELECT COUNT(*) FROM {target}"), &[]).unwrap();
-            assert_eq!(n.text(0, 0), table.rows.len().to_string(), "{d:?}");
-            db.exec(&format!("DROP TABLE {target}"), &[], 1).unwrap();
+            src.commit().unwrap();
+            let obj = ObjRef { kind: ObjKind::Table, schema: schema.into(), name: name.into() };
+            let info = src.info(&obj, InfoTab::Columns).unwrap();
+            let cols: Vec<Col> = (0..info.rows.len()).map(|r| Col { name: info.text(r, 0).into(), ty: info.text(r, 1).into(), numeric: false }).collect();
+            let Outcome::Rows { table, .. } = src.exec(&format!("SELECT * FROM {source}"), &[], 100_000).unwrap() else { panic!() };
+            for (d, schema) in [(Dialect::Oracle, "SCOTT"), (Dialect::Postgres, "public"), (Dialect::MySql, "demo")] {
+                let mut db = connect(d);
+                let name = if d == Dialect::Oracle { "HEMATITE_COPY" } else { "hematite_copy" };
+                let target = sql::qualified(schema, name, d);
+                let _ = db.exec(&format!("DROP TABLE {target}"), &[], 1);
+                let keep: Vec<usize> = (0..cols.len()).filter(|&i| !binary(&cols[i].ty)).collect();
+                let tcols: Vec<Col> = keep
+                    .iter()
+                    .map(|&i| {
+                        let ty = map_type(&cols[i].ty, from, d);
+                        let n = if d == Dialect::Oracle { cols[i].name.to_uppercase() } else { cols[i].name.to_lowercase() };
+                        Col { name: n, numeric: crate::import::numeric_type(&ty), ty }
+                    })
+                    .collect();
+                let defs: Vec<String> = tcols.iter().map(|c| format!("{} {}", sql::ident(&c.name, d), c.ty)).collect();
+                db.exec(&format!("CREATE TABLE {target} ({})", defs.join(", ")), &[], 1).unwrap_or_else(|e| panic!("{from:?} to {d:?}: {}\n{defs:?}", e.msg));
+                let rows: Vec<Vec<Cell>> = table.rows.iter().map(|r| keep.iter().map(|&i| convert(r[i].clone(), &cols[i].ty, d)).collect()).collect();
+                crate::import::insert_rows(db.as_mut(), &target, &tcols, &rows, d).unwrap_or_else(|e| panic!("{from:?} to {d:?}: {}", e.msg));
+                db.commit().unwrap();
+                let copy = db.query(&format!("SELECT * FROM {target} ORDER BY 1"), &[]).unwrap();
+                assert_eq!(copy.rows.len(), 2, "{from:?} to {d:?}");
+                let t = tcols.iter().position(|c| c.name.eq_ignore_ascii_case("t")).unwrap();
+                assert!(copy.rows[0][t].as_deref() == Some(&long), "{from:?} to {d:?}: long text");
+                let short = |rows: &[Vec<Cell>]| -> Vec<Vec<Cell>> { rows.iter().map(|r| r.iter().enumerate().filter(|(i, _)| *i != t).map(|(_, v)| v.clone()).collect()).collect() };
+                let row = format!("{:?}", short(&copy.rows)[0]);
+                eprintln!("{from:?} to {d:?}\n  {defs:?}\n  {row}");
+                if from == Dialect::Oracle {
+                    assert!(row.contains("2026-01-02 03:04:05") && row.contains("1.5"), "{d:?}: {row}");
+                }
+                if from == d {
+                    // nothing gets lost within one kind of database
+                    let types: Vec<&str> = tcols.iter().map(|c| c.ty.as_str()).collect();
+                    assert_eq!(types, keep.iter().map(|&i| cols[i].ty.as_str()).collect::<Vec<_>>());
+                    let kept: Vec<Vec<Cell>> = table.rows.iter().map(|r| keep.iter().map(|&i| r[i].clone()).collect()).collect();
+                    assert_eq!(short(&kept), short(&copy.rows), "{d:?}");
+                }
+                db.exec(&format!("DROP TABLE {target}"), &[], 1).unwrap();
+            }
+            src.exec(&format!("DROP TABLE {source}"), &[], 1).unwrap();
         }
     }
 
     #[test]
     fn type_mapping() {
-        assert_eq!(map_type("VARCHAR2(30)", Dialect::Postgres), "varchar(30)");
-        assert_eq!(map_type("VARCHAR2(30 CHAR)", Dialect::MySql), "VARCHAR(30)");
-        assert_eq!(map_type("NUMBER(7,2)", Dialect::MySql), "DECIMAL(7,2)");
-        assert_eq!(map_type("NUMBER", Dialect::Postgres), "numeric");
-        assert_eq!(map_type("int", Dialect::Oracle), "NUMBER(10)");
-        assert_eq!(map_type("character varying(10)", Dialect::Oracle), "VARCHAR2(10 CHAR)");
-        assert_eq!(map_type("timestamp without time zone", Dialect::MySql), "DATETIME(6)");
-        assert_eq!(map_type("boolean", Dialect::Oracle), "NUMBER(1)");
-        assert_eq!(map_type("jsonb", Dialect::MySql), "JSON");
-        assert_eq!(map_type("datetime", Dialect::Oracle), "TIMESTAMP");
-        assert_eq!(map_type("text", Dialect::MySql), "TEXT");
-        assert!(binary("bytea") && binary("BLOB") && !binary("varchar(10)"));
-        assert_eq!(convert(Some("t".into()), "boolean", Dialect::Oracle).as_deref(), Some("1"));
-        assert_eq!(convert(Some("2026-01-02 03:04:05+01".into()), "timestamp with time zone", Dialect::MySql).as_deref(), Some("2026-01-02 03:04:05"));
+        use Dialect::*;
+        for (ty, from, to, want) in [
+            ("VARCHAR2(30)", Oracle, Postgres, "varchar(30)"),
+            ("VARCHAR2(30 CHAR)", Oracle, MySql, "VARCHAR(30)"),
+            ("NUMBER(7,2)", Oracle, MySql, "DECIMAL(7,2)"),
+            ("NUMBER", Oracle, Postgres, "numeric"),
+            ("DATE", Oracle, Postgres, "timestamp(0)"),
+            ("DATE", Oracle, MySql, "DATETIME"),
+            ("date", Postgres, Oracle, "DATE"),
+            ("BINARY_DOUBLE", Oracle, Postgres, "double precision"),
+            ("FLOAT", Oracle, Postgres, "numeric"),
+            ("FLOAT", Oracle, MySql, "DOUBLE"),
+            ("float", MySql, Postgres, "REAL"),
+            ("int", MySql, Oracle, "NUMBER(10)"),
+            ("int unsigned", MySql, Postgres, "BIGINT"),
+            ("bigint unsigned", MySql, Postgres, "numeric(20)"),
+            ("character varying(10)", Postgres, Oracle, "VARCHAR2(10 CHAR)"),
+            ("timestamp without time zone", Postgres, MySql, "DATETIME(6)"),
+            ("timestamp with time zone", Postgres, MySql, "DATETIME(6)"),
+            ("timestamp with time zone", Postgres, Oracle, "TIMESTAMP WITH TIME ZONE"),
+            ("TIMESTAMP(6) WITH TIME ZONE", Oracle, Postgres, "timestamptz"),
+            ("boolean", Postgres, Oracle, "NUMBER(1)"),
+            ("jsonb", Postgres, MySql, "JSON"),
+            ("datetime", MySql, Oracle, "TIMESTAMP"),
+            ("text", Postgres, MySql, "LONGTEXT"),
+            // the same kind of database keeps the type, unless someone made it
+            ("timestamp(3) with time zone", Postgres, Postgres, "timestamp(3) with time zone"),
+            ("integer[]", Postgres, Postgres, "integer[]"),
+            ("mood", Postgres, Postgres, "text"),
+            ("enum('a','B')", MySql, MySql, "enum('a','B')"),
+            ("tinyint(1)", MySql, MySql, "tinyint(1)"),
+            ("LONG", Oracle, Oracle, "CLOB"),
+        ] {
+            assert_eq!(map_type(ty, from, to), want, "{ty}");
+        }
+        assert!(binary("bytea") && binary("BLOB") && !binary("varchar(10)") && !binary("BINARY_DOUBLE"));
+        for (v, to, want) in [("t", Oracle, "1"), ("f", MySql, "0"), ("TRUE", MySql, "1"), ("t", Postgres, "t")] {
+            assert_eq!(convert(Some(v.into()), "boolean", to).as_deref(), Some(want));
+        }
+        for (v, to, want) in [
+            ("2026-01-02 03:04:05+01", MySql, "2026-01-02 03:04:05"),
+            ("2026-01-02 03:04:05.5+01", Oracle, "2026-01-02 03:04:05.5 +01:00"),
+            ("2026-01-02 03:04:05 +05:30", MySql, "2026-01-02 03:04:05"),
+            ("2026-01-02 03:04:05-02:30", Oracle, "2026-01-02 03:04:05 -02:30"),
+            ("2026-01-02 03:04:05+01", Postgres, "2026-01-02 03:04:05+01"),
+        ] {
+            assert_eq!(convert(Some(v.into()), "timestamp with time zone", to).as_deref(), Some(want));
+        }
     }
 }

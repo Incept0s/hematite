@@ -83,6 +83,8 @@ impl ConnTree {
                     errors.push(e.msg);
                 }
                 if let Some(key) = refresh {
+                    self.columns.retain(|(schema, _), _| *schema != key.0);
+                    self.catalog.retain(|(schema, _), _| *schema != key.0);
                     self.objects.remove(&key);
                 }
             } else {
@@ -424,7 +426,9 @@ fn drop_sql(d: Dialect, obj: &ObjRef) -> String {
     let schema = sql::ident(&obj.schema, d);
     match (d, obj.kind) {
         (Dialect::Postgres, ObjKind::Function | ObjKind::Procedure) => {
-            format!("DROP {} {schema}.{}", obj.kind.oracle(), obj.name)
+            // the name carries the argument types: my_func(integer)
+            let (name, args) = obj.name.split_at(obj.name.find('(').unwrap_or(obj.name.len()));
+            format!("DROP {} {schema}.{}{args}", obj.kind.oracle(), sql::ident(name, d))
         }
         (Dialect::Postgres, ObjKind::Trigger) => {
             let (tg, table) = obj.name.split_once(" ON ").unwrap_or((&obj.name, ""));

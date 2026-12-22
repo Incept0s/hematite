@@ -72,7 +72,10 @@ pub struct ObjectView {
     export: Option<ExportDlg>,
 }
 
-/// Rows can be edited when they have an id: ROWID, ctid, or (MySQL) a primary key.
+/// A row of a PostgreSQL table as "1234(0,1)". Each partition counts its own ctids, so the partition belongs to it.
+pub const PG_ROW_ID: &str = "tableoid::text || ctid::text";
+
+/// Rows can be edited when they have an id: ROWID, tableoid and ctid, or (MySQL) a primary key.
 fn editable(d: Dialect, kind: ObjKind, keys: &[String]) -> bool {
     kind == ObjKind::Table && (d != Dialect::MySql || !keys.is_empty())
 }
@@ -110,7 +113,11 @@ pub fn edit_statements(g: &Grid, d: Dialect, target: &str, keys: &[String]) -> V
             binds.push(("rid".into(), Some(rid(r))));
             "ROWID = :rid".to_string()
         }
-        Dialect::Postgres => format!("ctid = {}", sql::literal(&rid(r))),
+        Dialect::Postgres => {
+            let id = rid(r);
+            let (table, ctid) = id.split_at(id.find('(').unwrap_or(0));
+            format!("tableoid = {} AND ctid = {}", sql::literal(table), sql::literal(ctid))
+        }
         Dialect::MySql => {
             let id = rid(r);
             let parts: Vec<String> =
@@ -247,7 +254,7 @@ impl ObjectView {
             }
             let rid = match d {
                 Dialect::Oracle => "ROWID AS \"ROWID$\", t.*".to_string(),
-                Dialect::Postgres => "ctid::text AS \"ctid$\", t.*".to_string(),
+                Dialect::Postgres => format!("{PG_ROW_ID} AS \"ctid$\", t.*"),
                 Dialect::MySql => {
                     let k: Vec<String> = keys.iter().map(|k| format!("t.{}", sql::ident(k, d))).collect();
                     format!("CONCAT_WS(CHAR(0 USING utf8mb4), {}) AS `key$`, t.*", k.join(", "))
@@ -280,6 +287,7 @@ impl ObjectView {
             match r {
                 Ok((Outcome::Rows { table, more, tag }, keys)) => {
                     let mut g = Grid::new(table, more, tag);
+                    (g.target, g.dialect, g.can_export) = (self.target(), self.d, true);
                     self.data.keys = keys;
                     if editable(self.d, self.obj.kind, &self.data.keys) {
                         g.hidden = 1;
@@ -323,6 +331,9 @@ impl ObjectView {
                     }
                     let note = if saved { "" } else { " Not committed yet." };
                     st.toast(format!("{} saved.{note}", sql::count(msgs.len(), "change")), ToastKind::Info);
+                    if let Some(g) = self.data.grid.as_mut() {
+                        g.settle();
+                    }
                     self.load_data(st);
                 }
                 Err(e) => st.toast(format!("Saving failed: {}", e.msg), ToastKind::Error),
@@ -334,7 +345,7 @@ impl ObjectView {
                 && let Some(r) = t.poll()
             {
                 *info = match r {
-                    Ok(table) => Info::Ready(Grid::new(table, false, 0)),
+                    Ok(table) => Info::Ready(Grid::new(table.with_numbers(), false, 0)),
                     Err(e) => Info::Failed(e.msg),
                 };
             }
@@ -497,16 +508,20 @@ impl ObjectView {
         let can_edit = editable(self.d, self.obj.kind, &self.data.keys);
         let mut apply = false;
         let mut save = false;
+        // beside a wide sidebar, icons alone keep it to one row
+        let short = ui.available_width() < 1240.0;
+        let label = |icon: &str, text: &str| if short { icon.to_string() } else { format!("{icon}  {text}") };
+        let width = |full: f32| if short { full * 0.7 } else { full };
         ui.horizontal_wrapped(|ui| {
             // a label that wraps as text would sit at the top of its row
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.label(RichText::new("WHERE").monospace().color(p.muted));
-            let r = ui.add(crate::theme::line_edit(&mut self.data.filter).hint_text("filter, e.g. id > 10").desired_width(165.0).font(egui::TextStyle::Monospace));
+            let r = ui.add(crate::theme::line_edit(&mut self.data.filter).hint_text("filter, e.g. id > 10").desired_width(width(165.0)).font(egui::TextStyle::Monospace));
             apply |= theme::submitted(ui, &r);
             ui.label(RichText::new("ORDER BY").monospace().color(p.muted));
-            let r = ui.add(crate::theme::line_edit(&mut self.data.order).hint_text("e.g. 1 DESC").desired_width(95.0).font(egui::TextStyle::Monospace));
+            let r = ui.add(crate::theme::line_edit(&mut self.data.order).hint_text("e.g. 1 DESC").desired_width(width(95.0)).font(egui::TextStyle::Monospace));
             apply |= theme::submitted(ui, &r);
-            if ui.button(format!("{}  Apply", icon::FUNNEL)).on_hover_text("Run the query again (Enter)").clicked() {
+            if ui.button(label(icon::FUNNEL, "Apply")).on_hover_text("Apply: run the query again (Enter)").clicked() {
                 apply = true;
             }
             if self.data.load.is_some() || self.data.save.is_some() {
@@ -515,7 +530,7 @@ impl ObjectView {
             if let Some(g) = self.data.grid.as_mut() {
                 if can_edit {
                     ui.separator();
-                    let dirty = g.edits.as_ref().is_some_and(|e| !e.is_empty());
+                    let dirty = g.unsaved();
                     if ui.button(icon::PLUS).on_hover_text("Add row").clicked() {
                         g.add_row();
                     }
@@ -523,11 +538,11 @@ impl ObjectView {
                         g.delete_selected();
                     }
                     let save_btn = if dirty {
-                        egui::Button::new(RichText::new(format!("{}  Save", icon::FLOPPY_DISK)).color(p.on_accent)).fill(p.accent)
+                        egui::Button::new(RichText::new(label(icon::FLOPPY_DISK, "Save")).color(p.on_accent)).fill(p.accent)
                     } else {
-                        egui::Button::new(format!("{}  Save", icon::FLOPPY_DISK))
+                        egui::Button::new(label(icon::FLOPPY_DISK, "Save"))
                     };
-                    if ui.add_enabled(dirty && self.data.save.is_none(), save_btn).on_hover_text("Write changes (Ctrl+S)").clicked() {
+                    if ui.add_enabled(dirty && self.data.save.is_none(), save_btn).on_hover_text("Save: write the changes (Ctrl+S)").clicked() {
                         save = true;
                     }
                     if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
@@ -537,16 +552,16 @@ impl ObjectView {
                 let pending = st.conns.get(&self.conn).is_some_and(|l| l.tx_pending);
                 if pending {
                     ui.separator();
-                    if ui.button(RichText::new(format!("{}  Commit", icon::CHECK)).color(p.warn)).clicked() {
+                    if ui.button(RichText::new(label(icon::CHECK, "Commit")).color(p.warn)).on_hover_text("Commit").clicked() {
                         st.end_tx_now(&self.conn, true);
                     }
-                    if ui.button(format!("{}  Rollback", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                    if ui.button(label(icon::ARROW_COUNTER_CLOCKWISE, "Rollback")).on_hover_text("Rollback").clicked() {
                         st.end_tx_now(&self.conn, false);
                         apply = true;
                     }
                 }
                 ui.separator();
-                ui.add(crate::theme::line_edit(&mut g.filter).hint_text(format!("{}  Find in rows", icon::MAGNIFYING_GLASS)).desired_width(115.0));
+                ui.add(crate::theme::line_edit(&mut g.filter).hint_text(format!("{}  Find in rows", icon::MAGNIFYING_GLASS)).desired_width(width(115.0)));
                 ui.label(RichText::new(g.row_count_label()).color(p.muted));
                 if g.more && ui.add_enabled(self.data.fetch.is_none(), egui::Button::new("Fetch all")).clicked() {
                     self.data.fetch_all = true;
@@ -573,10 +588,12 @@ impl ObjectView {
         }
         if save
             && self.data.save.is_none()
-            && let Some(g) = self.data.grid.as_ref()
             && let Some(s) = st.main(&self.conn)
+            && let target = self.target()
+            && let Some(g) = self.data.grid.as_mut()
         {
-            let stmts = edit_statements(g, self.d, &self.target(), &self.data.keys);
+            g.commit_editing();
+            let stmts = edit_statements(g, self.d, &target, &self.data.keys);
             if !stmts.is_empty() {
                 let commit = st.conns.get(&self.conn).is_some_and(|l| l.commits_itself());
                 self.data.save = Some(s.run(&st.ctx, move |db| apply_edits(db, &stmts, commit)));
@@ -643,23 +660,29 @@ impl ObjectView {
             && let Some(s) = st.meta(&self.conn)
         {
             let text = c.editor.text.clone();
-            let sql = if d == Dialect::MySql && !text.to_uppercase().contains("DELIMITER") {
-                // the server takes a routine with its inner ';' as one statement
-                text.trim().trim_end_matches(';').to_string()
-            } else {
-                sql::split(&text, d).first().map(|s| s.text(&text).to_string()).unwrap_or_default()
+            let statement = |text: &str| {
+                if d == Dialect::MySql && !text.to_uppercase().contains("DELIMITER") {
+                    // the server takes a routine with its inner ';' as one statement
+                    text.trim().trim_end_matches(';').to_string()
+                } else {
+                    sql::split(text, d).first().map(|s| s.text(text).to_string()).unwrap_or_default()
+                }
             };
+            let sql = statement(&text);
             c.msg = None;
             let replace = (d == Dialect::MySql).then(|| {
                 let drop = format!("DROP {} IF EXISTS {}", self.obj.kind.oracle(), sql::qualified(&self.obj.schema, &self.obj.name, d));
-                (drop, c.orig.clone())
+                (drop, statement(&c.orig))
             });
             c.compile = Some(s.run(&ctx, move |db| match replace {
                 // MySQL has no CREATE OR REPLACE for routines: drop, create, and put the old one back on failure
                 Some((drop, orig)) => {
                     db.exec(&drop, &[], 1)?;
-                    db.exec(&sql, &[], 1).inspect_err(|_| {
-                        let _ = db.exec(&orig, &[], 1);
+                    db.exec(&sql, &[], 1).map_err(|mut e| {
+                        if let Err(r) = db.exec(&orig, &[], 1) {
+                            e.msg = format!("{}\nThe old version could not be put back: {}. Keep this tab open, its code is only here.", e.msg, r.msg);
+                        }
+                        e
                     })
                 }
                 None => db.exec(&sql, &[], 1),
@@ -831,8 +854,9 @@ mod tests {
         assert_eq!(stmts[1].0, "UPDATE SCOTT.T SET NAME = :v2, D = TO_DATE(:v3, 'YYYY-MM-DD HH24:MI:SS') WHERE ROWID = :rid");
         assert_eq!(stmts[1].1.last().unwrap(), &("rid".to_string(), Some("AAA".to_string())));
         assert_eq!(stmts[2].0, "INSERT INTO SCOTT.T (ID) VALUES (:v1)");
+        g.table.rows[0][0] = Some("16384(0,1)".into());
         let pg = edit_statements(&g, Dialect::Postgres, "public.t", &[]);
-        assert_eq!(pg[1].0, "UPDATE public.t SET \"NAME\" = 'x', \"D\" = '2026-01-02 00:00:00' WHERE ctid = 'AAA'");
+        assert_eq!(pg[1].0, "UPDATE public.t SET \"NAME\" = 'x', \"D\" = '2026-01-02 00:00:00' WHERE tableoid = '16384' AND ctid = '(0,1)'");
         g.table.rows[0][0] = Some("1\0a\\b".into());
         let my = edit_statements(&g, Dialect::MySql, "db.t", &["ID".into(), "NAME".into()]);
         assert_eq!(my[1].0, "UPDATE db.t SET NAME = 'x', D = '2026-01-02 00:00:00' WHERE ID = '1' AND NAME = 'a\\\\b'");

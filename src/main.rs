@@ -19,6 +19,7 @@ mod import;
 mod mcp;
 mod notebook;
 mod objview;
+mod pdf;
 mod reports;
 mod snippets;
 mod sql;

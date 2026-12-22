@@ -55,18 +55,27 @@ fn html_escape(v: &str) -> String {
     v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// An integer beyond 64 bits: a JSON or Excel number would lose its last digits.
+fn long_integer(v: &str) -> bool {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    digits.bytes().all(|b| b.is_ascii_digit()) && v.parse::<i64>().is_err() && v.parse::<u64>().is_err()
+}
+
 /// SQL literal for a value of the given column.
 pub fn sql_value(v: &Cell, col: &Col, d: Dialect) -> String {
     let Some(v) = v else { return "NULL".into() };
     let ty = col.ty.to_uppercase();
-    if col.numeric && v.parse::<f64>().is_ok() {
+    if col.numeric && v.parse::<f64>().is_ok_and(f64::is_finite) {
         return v.clone();
     }
     if d == Dialect::Oracle {
         if ty == "DATE" {
             return format!("TO_DATE({}, 'YYYY-MM-DD HH24:MI:SS')", sql::literal(v));
         }
-        if ty.starts_with("TIMESTAMP") && !ty.contains("ZONE") {
+        if ty.starts_with("TIMESTAMP") && ty.contains("TIME ZONE") {
+            return format!("TO_TIMESTAMP_TZ({}, 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')", sql::literal(v));
+        }
+        if ty.starts_with("TIMESTAMP") {
             return format!("TO_TIMESTAMP({}, 'YYYY-MM-DD HH24:MI:SS.FF')", sql::literal(v));
         }
     }
@@ -98,27 +107,37 @@ pub fn render<'a>(
             }
         }
         Format::Json => {
-            let arr: Vec<serde_json::Value> = rows
+            // written by hand: serde_json sorts the names, keeps one of two that are alike, and rounds decimals
+            let quoted = |s: &str| serde_json::Value::from(s).to_string();
+            let mut names: Vec<String> = Vec::new();
+            for c in cols {
+                let mut name = c.name.clone();
+                let mut n = 1;
+                while names.contains(&name) || n > 1 && cols.iter().any(|c| c.name == name) {
+                    n += 1;
+                    name = format!("{}_{n}", c.name);
+                }
+                names.push(name);
+            }
+            let rows: Vec<String> = rows
                 .map(|r| {
-                    let obj = cols
+                    let fields: Vec<String> = names
                         .iter()
+                        .zip(cols)
                         .zip(r)
-                        .map(|(c, v)| {
+                        .map(|((name, c), v)| {
                             let val = match v {
-                                None => serde_json::Value::Null,
-                                Some(s) if c.numeric => serde_json::from_str::<serde_json::Number>(s)
-                                    .map(serde_json::Value::Number)
-                                    .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
-                                Some(s) => serde_json::Value::String(s.clone()),
+                                None => "null".into(),
+                                Some(s) if c.numeric && !long_integer(s) && serde_json::from_str::<serde_json::Number>(s).is_ok() => s.clone(),
+                                Some(s) => quoted(s),
                             };
-                            (c.name.clone(), val)
+                            format!("    {}: {val}", quoted(name))
                         })
-                        .collect::<serde_json::Map<_, _>>();
-                    serde_json::Value::Object(obj)
+                        .collect();
+                    format!("  {{\n{}\n  }}", fields.join(",\n"))
                 })
                 .collect();
-            out = serde_json::to_string_pretty(&arr).unwrap_or_default();
-            out.push('\n');
+            out = if rows.is_empty() { "[]\n".into() } else { format!("[\n{}\n]\n", rows.join(",\n")) };
         }
         Format::Insert => {
             let names = cols.iter().map(|c| sql::ident(&c.name, d)).collect::<Vec<_>>().join(", ");
@@ -168,7 +187,7 @@ pub fn xlsx(cols: &[Col], rows: &[Vec<Cell>]) -> Result<Vec<u8>, String> {
         for (c, (v, col)) in row.iter().zip(cols).enumerate() {
             let Some(v) = v else { continue };
             match v.parse::<f64>() {
-                Ok(n) if col.numeric && n.is_finite() => ws.write_number(r, c as u16, n),
+                Ok(n) if col.numeric && n.is_finite() && !(long_integer(v) || v.len() > 15 && v.parse::<i64>().is_ok()) => ws.write_number(r, c as u16, n),
                 _ => ws.write_string(r, c as u16, v),
             }
             .map_err(err)?;
@@ -218,6 +237,18 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v[1]["ID"], serde_json::json!(2.5));
         assert_eq!(v[1]["NAME"], serde_json::Value::Null);
+        let big = [vec![Some("12345678901234567890123".to_string()), None, None]];
+        let j = render(Format::Json, &cols(), big.iter().map(|r| r.as_slice()), "T", Dialect::Oracle, true);
+        assert!(j.contains("\"12345678901234567890123\""));
+        // columns in their order, both of two with one name, every digit
+        let twice: Vec<Col> = ["b", "a", "b", "b_2"].map(|n| Col { name: n.into(), ty: "NUMBER".into(), numeric: true }).into();
+        let row = [["0.12345678901234567890123", "1", "2.50", "3"].map(|v| Some(v.to_string())).to_vec()];
+        let j = render(Format::Json, &twice, row.iter().map(|r| r.as_slice()), "T", Dialect::Oracle, true);
+        assert_eq!(j, "[\n  {\n    \"b\": 0.12345678901234567890123,\n    \"a\": 1,\n    \"b_3\": 2.50,\n    \"b_2\": 3\n  }\n]\n");
+        assert_eq!(render(Format::Json, &twice, std::iter::empty(), "T", Dialect::Oracle, true), "[]\n");
+        let nan = [vec![Some("NaN".to_string()), None, None]];
+        let s = render(Format::Insert, &cols(), nan.iter().map(|r| r.as_slice()), "T", Dialect::Postgres, true);
+        assert!(s.contains("VALUES ('NaN',"), "{s}");
         let x = xlsx(&cols(), &r).unwrap();
         assert_eq!(&x[..2], b"PK", "a zip container");
     }

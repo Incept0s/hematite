@@ -36,6 +36,15 @@ impl Table {
     pub fn first_col(&self) -> Vec<String> {
         (0..self.rows.len()).map(|r| self.text(r, 0).to_string()).collect()
     }
+    /// PostgreSQL's catalog queries come without types: columns that hold only numbers
+    /// sort and align as such.
+    pub fn with_numbers(mut self) -> Table {
+        for (c, col) in self.cols.iter_mut().enumerate().filter(|(_, c)| c.ty.is_empty()) {
+            let mut vals = self.rows.iter().filter_map(|r| r.get(c)?.as_deref()).peekable();
+            col.numeric = vals.peek().is_some() && vals.all(|v| v.parse::<f64>().is_ok_and(f64::is_finite));
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug)]

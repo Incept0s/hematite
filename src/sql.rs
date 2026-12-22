@@ -60,7 +60,8 @@ pub fn tokenize(s: &str, d: Dialect) -> Vec<Token> {
                 i += c.len_utf8();
             }
             kind = Tok::Space;
-        } else if s[i..].starts_with("--") || (c == '#' && d == Dialect::MySql) {
+        // MySQL wants a space behind the dashes: 5--3 is a sum
+        } else if s[i..].starts_with("--") && (d != Dialect::MySql || b.get(i + 2).is_none_or(|b| *b <= b' ')) || (c == '#' && d == Dialect::MySql) {
             i = s[i..].find('\n').map_or(s.len(), |p| i + p);
             kind = Tok::Comment;
         } else if d == Dialect::MySql && (c == '\'' || c == '"' || c == '`') {
@@ -82,7 +83,16 @@ pub fn tokenize(s: &str, d: Dialect) -> Vec<Token> {
             i = boundary(s, i);
             kind = if q == b'`' { Tok::Quoted } else { Tok::Str };
         } else if s[i..].starts_with("/*") {
-            i = s[i + 2..].find("*/").map_or(s.len(), |p| i + 2 + p + 2);
+            let mut depth = 1;
+            i += 2;
+            while depth > 0 && i < b.len() {
+                match &b[i..(i + 2).min(b.len())] {
+                    b"*/" => (depth, i) = (depth - 1, i + 2),
+                    // only PostgreSQL's comments nest
+                    b"/*" if d == Dialect::Postgres => (depth, i) = (depth + 1, i + 2),
+                    _ => i += 1,
+                }
+            }
             kind = Tok::Comment;
         } else if d == Dialect::Oracle
             && (c == 'q' || c == 'Q')
@@ -215,6 +225,56 @@ pub fn leading_words(s: &str, d: Dialect, n: usize) -> Vec<String> {
         .collect()
 }
 
+/// The statement without the database passwords in it, for the history. What takes their place is
+/// no SQL: run again, the statement fails instead of setting a wrong password.
+pub fn hide_passwords(sql: &str, d: Dialect) -> String {
+    let up = sql.to_uppercase();
+    if !["IDENTIFIED", "PASSWORD", "CONN"].iter().any(|w| up.contains(w)) {
+        return sql.to_string();
+    }
+    let toks: Vec<Token> = tokenize(sql, d).into_iter().filter(|t| !matches!(t.kind, Tok::Space | Tok::Comment)).collect();
+    let words: Vec<String> = toks.iter().map(|t| if t.kind == Tok::Str { String::new() } else { sql[t.start..t.end].to_uppercase() }).collect();
+    let word = |i: usize, back: usize| i.checked_sub(back).map_or("", |i| words[i].as_str());
+    let lead = words.first().map_or("", String::as_str);
+    let mut hide: Vec<(usize, usize)> = Vec::new();
+    // SQL*Plus: CONNECT user/password@database
+    if d == Dialect::Oracle
+        && matches!(lead, "CONN" | "CONNECT")
+        && let Some(at) = sql.find('/')
+    {
+        let end = sql[at + 1..].find(|c: char| c == '@' || c.is_whitespace()).map_or(sql.len(), |e| at + 1 + e);
+        hide.push((at + 1, end));
+    }
+    let mut identified = false;
+    for (i, t) in toks.iter().enumerate() {
+        identified |= words[i] == "IDENTIFIED";
+        // IDENTIFIED BY x [REPLACE y], BY VALUES 'x', WITH plugin BY 'x', WITH plugin AS 'x'
+        let by = identified && matches!(word(i, 1), "BY" | "VALUES" | "AS" | "REPLACE") && !matches!(words[i].as_str(), "VALUES" | "PASSWORD");
+        // PASSWORD 'x', SET PASSWORD FOR y = 'x', MASTER_PASSWORD = 'x', CONNECTION '... password=x'
+        let text = t.kind == Tok::Str
+            && (word(i, 1).ends_with("PASSWORD")
+                || word(i, 1) == "CONNECTION"
+                || matches!(word(i, 1), "=" | "(")
+                    && (word(i, 2).ends_with("PASSWORD") && matches!(lead, "SET" | "CHANGE" | "START" | "ALTER") || lead == "SET" && words.get(1).is_some_and(|w| w == "PASSWORD")));
+        if by || text {
+            // an unquoted password may be several tokens, up to the next space
+            let glued = toks[i + 1..].iter().zip(&words[i + 1..]).scan(t.end, |end, (n, w)| (n.start == *end && !matches!(w.as_str(), ";" | "," | ")")).then(|| { *end = n.end; n.end }));
+            hide.push((t.start, glued.last().unwrap_or(t.end)));
+        }
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for (a, b) in hide.into_iter().filter(|(a, b)| a < b) {
+        if a >= last {
+            out.push_str(&sql[last..a]);
+            out.push_str("<hidden>");
+            last = b;
+        }
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
 fn is_plsql_start(words: &[String]) -> bool {
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
     match w.as_slice() {
@@ -259,6 +319,8 @@ pub fn split(s: &str, d: Dialect) -> Vec<Stmt> {
     // MySQL client `DELIMITER` command; a custom one also turns off the blank-line rule
     let mut delim = String::from(";");
     let mut skip_until = 0;
+    // open blocks of a PostgreSQL `BEGIN ATOMIC` body, whose statements belong to the CREATE
+    let (mut atomic, mut after_begin) = (0, false);
 
     for (idx, t) in toks.iter().enumerate() {
         let text = &s[t.start..t.end];
@@ -273,7 +335,7 @@ pub fn split(s: &str, d: Dialect) -> Vec<Stmt> {
                     mode_known = true;
                     line_cmd = true;
                 }
-                if (newlines > 0 && line_cmd) || (newlines >= 2 && !plsql && depth <= 0 && delim == ";") {
+                if (newlines > 0 && line_cmd) || (newlines >= 2 && !plsql && atomic == 0 && depth <= 0 && delim == ";") {
                     out.push(Stmt { start: start.take().unwrap(), end: last_end });
                 }
                 continue;
@@ -314,6 +376,7 @@ pub fn split(s: &str, d: Dialect) -> Vec<Stmt> {
             start = Some(t.start);
             words.clear();
             depth = 0;
+            atomic = 0;
             mode_known = false;
             plsql = false;
             line_cmd = false;
@@ -333,12 +396,23 @@ pub fn split(s: &str, d: Dialect) -> Vec<Stmt> {
                 line_cmd = d == Dialect::Oracle && is_sqlplus(&words);
             }
         }
+        if d == Dialect::Postgres && t.kind == Tok::Word {
+            let is = |w: &str| text.eq_ignore_ascii_case(w);
+            if atomic == 0 {
+                atomic = usize::from(after_begin && is("ATOMIC"));
+            } else if is("CASE") {
+                atomic += 1;
+            } else if is("END") {
+                atomic -= 1;
+            }
+            after_begin = is("BEGIN");
+        }
         match text {
             "(" => depth += 1,
             ")" => depth -= 1,
             // SQL*Plus commands tolerate a trailing ';'
             ";" if line_cmd => continue,
-            ";" if !plsql && delim == ";" => {
+            ";" if !plsql && atomic == 0 && delim == ";" => {
                 out.push(Stmt { start: start.take().unwrap(), end: last_end });
                 continue;
             }
@@ -782,6 +856,40 @@ mod tests {
 
     fn texts(s: &str, d: Dialect) -> Vec<String> {
         split(s, d).iter().map(|st| st.text(s).to_string()).collect()
+    }
+
+    #[test]
+    fn history_hides_passwords() {
+        use Dialect::*;
+        for (d, sql, want) in [
+            (Oracle, "create user a identified by tiger#1! quota 1M on users", "create user a identified by <hidden> quota 1M on users"),
+            (Oracle, "ALTER USER a IDENTIFIED BY \"New pw\" REPLACE \"old\";", "ALTER USER a IDENTIFIED BY <hidden> REPLACE <hidden>;"),
+            (Oracle, "alter user a identified by values 'S:1F'", "alter user a identified by values <hidden>"),
+            (Oracle, "create database link l connect to u identified by p using 'db'", "create database link l connect to u identified by <hidden> using 'db'"),
+            (Oracle, "conn scott/tiger@db", "conn scott/<hidden>@db"),
+            (Oracle, "select 1/2 from dual connect by level < 3", "select 1/2 from dual connect by level < 3"),
+            (Postgres, "alter role a with password 'it''s' valid until '2030-01-01'", "alter role a with password <hidden> valid until '2030-01-01'"),
+            (Postgres, "create user mapping for a server s options (user 'u', password 'p')", "create user mapping for a server s options (user 'u', password <hidden>)"),
+            (MySql, "CREATE USER 'a'@'%' IDENTIFIED WITH caching_sha2_password BY 'p\\'q'", "CREATE USER 'a'@'%' IDENTIFIED WITH caching_sha2_password BY <hidden>"),
+            (MySql, "SET PASSWORD FOR 'a'@'%' = PASSWORD('p')", "SET PASSWORD FOR 'a'@'%' = PASSWORD(<hidden>)"),
+            (MySql, "CHANGE MASTER TO MASTER_HOST='h', MASTER_PASSWORD='p'", "CHANGE MASTER TO MASTER_HOST='h', MASTER_PASSWORD=<hidden>"),
+            // a column of that name is data like any other
+            (Postgres, "update users set password = 'x' where id = 1", "update users set password = 'x' where id = 1"),
+        ] {
+            assert_eq!(hide_passwords(sql, d), want);
+        }
+    }
+
+    #[test]
+    fn comments_by_dialect() {
+        let s = "select 1 /* a /* ; */ ; */ + 1; select 2";
+        assert_eq!(split(s, Dialect::Postgres).len(), 2);
+        assert_eq!(split(s, Dialect::Oracle).len(), 3);
+        assert_eq!(split("select 5--3; select 2", Dialect::MySql).len(), 2);
+        assert_eq!(split("select 5 -- 3; select 2", Dialect::MySql).len(), 1);
+        assert_eq!(split("select 1 /* ä", Dialect::Postgres).len(), 1);
+        let f = "create function f(a int) returns int begin atomic\n select 1;\n\n select case when a > 1 then 2 end;\nend; begin; select 3; end;";
+        assert_eq!(split(f, Dialect::Postgres).len(), 4);
     }
 
     #[test]

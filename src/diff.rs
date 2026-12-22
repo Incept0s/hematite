@@ -1,4 +1,4 @@
-//! Schema compare: tables (by column), views, indexes and code of two
+//! Schema compare: tables (by column, key and constraint), views, indexes and code of two
 //! schemas on the same kind of database, and a script that makes the target
 //! match the source. Drops come out commented.
 
@@ -30,7 +30,8 @@ fn cols_sql(d: Dialect) -> &'static str {
              WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
         }
         Dialect::MySql => {
-            "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, IF(c.IS_NULLABLE = 'YES', 'Y', 'N'), c.COLUMN_DEFAULT \
+            "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, IF(c.IS_NULLABLE = 'YES', 'Y', 'N'), c.COLUMN_DEFAULT, \
+             c.COLUMN_COMMENT, c.EXTRA, c.GENERATION_EXPRESSION, c.COLLATION_NAME \
              FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
              WHERE c.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'BASE TABLE' ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"
         }
@@ -47,10 +48,132 @@ fn kinds(d: Dialect) -> &'static [ObjKind] {
     }
 }
 
+/// A key or constraint, or on MySQL an index, which its table's DDL carries.
+#[derive(Clone, Debug, Default)]
+struct Key {
+    name: String,
+    primary: bool,
+    /// What it does. Names given by the database differ from schema to schema, so they are left out.
+    def: String,
+    /// What goes after ADD and after DROP.
+    add: String,
+    drop: String,
+}
+
+/// The keys of every table with its name, foreign keys last. Names of the schema itself are left
+/// out: the script switches to the target schema before it runs.
+fn keys(db: &mut dyn Db, schema: &str) -> R<Vec<(String, Key)>> {
+    let d = db.dialect();
+    let mut out = Vec::new();
+    if d == Dialect::Postgres {
+        // those of a partition come with its parent's
+        let t = db.query(
+            "SELECT c.relname, k.conname, k.contype::text, pg_get_constraintdef(k.oid) FROM pg_constraint k \
+             JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND k.contype IN ('p', 'u', 'x', 'c', 'f') AND k.conislocal AND k.conparentid = 0 \
+             ORDER BY 1, k.contype = 'f', 2",
+            &[schema],
+        )?;
+        for r in 0..t.rows.len() {
+            let name = sql::ident(t.text(r, 1), d);
+            let def = unqualify(t.text(r, 3), schema, d).replace(SCHEMA, "");
+            let key = Key { name: t.text(r, 1).into(), primary: t.text(r, 2) == "p", add: format!("CONSTRAINT {name} {def}"), drop: format!("CONSTRAINT {name}"), def };
+            out.push((t.text(r, 0).to_string(), key));
+        }
+    } else if d == Dialect::Oracle {
+        let cols = |owner: &str, name: &str| {
+            format!(
+                "(SELECT LISTAGG('\"' || k.column_name || '\"', ', ') WITHIN GROUP (ORDER BY k.position) FROM all_cons_columns k \
+                 WHERE k.owner = {owner} AND k.constraint_name = {name})"
+            )
+        };
+        let t = db.query(
+            &format!(
+                "SELECT c.table_name, c.constraint_name, c.constraint_type, c.generated, {}, r.owner, r.table_name, {}, c.delete_rule, \
+                 DECODE(c.deferrable, 'DEFERRABLE', ' DEFERRABLE') || DECODE(c.deferred, 'DEFERRED', ' INITIALLY DEFERRED') || DECODE(c.status, 'DISABLED', ' DISABLE'), \
+                 c.search_condition FROM all_constraints c \
+                 LEFT JOIN all_constraints r ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name \
+                 WHERE c.owner = :1 AND c.constraint_type IN ('P', 'U', 'C', 'R') ORDER BY c.table_name, DECODE(c.constraint_type, 'R', 1, 0), c.constraint_name",
+                cols("c.owner", "c.constraint_name"),
+                cols("r.owner", "r.constraint_name")
+            ),
+            &[schema],
+        )?;
+        for r in 0..t.rows.len() {
+            let (ty, own, condition) = (t.text(r, 2), t.text(r, 4), t.text(r, 10).trim());
+            // NOT NULL is compared with the column
+            if ty == "C" && condition == format!("{own} IS NOT NULL") {
+                continue;
+            }
+            let mut def = match ty {
+                "P" => format!("PRIMARY KEY ({own})"),
+                "U" => format!("UNIQUE ({own})"),
+                "C" => format!("CHECK ({condition})"),
+                _ => {
+                    let owner = if t.text(r, 5) == schema { String::new() } else { format!("\"{}\".", t.text(r, 5)) };
+                    let rule = match t.text(r, 8) {
+                        "" | "NO ACTION" => String::new(),
+                        rule => format!(" ON DELETE {rule}"),
+                    };
+                    format!("FOREIGN KEY ({own}) REFERENCES {owner}\"{}\" ({}){rule}", t.text(r, 6), t.text(r, 7))
+                }
+            };
+            def.push_str(t.text(r, 9));
+            let name = format!("CONSTRAINT {}", sql::ident(t.text(r, 1), d));
+            let add = if t.text(r, 3) == "USER NAME" { format!("{name} {def}") } else { def.clone() };
+            out.push((t.text(r, 0).to_string(), Key { name: t.text(r, 1).into(), primary: ty == "P", def, add, drop: name }));
+        }
+    }
+    Ok(out)
+}
+
+/// The keys in MySQL's SHOW CREATE TABLE, a line each between the columns and the ")".
+fn mysql_keys(ddl: &str) -> Vec<Key> {
+    let mut out: Vec<Key> = Vec::new();
+    for line in ddl.lines().skip(1).map(str::trim).take_while(|l| !l.starts_with(')')) {
+        let line = line.trim_end_matches(',').replace(SCHEMA, "");
+        let quoted = line.find('`').and_then(|a| Some(&line[a..a + 2 + line[a + 1..].find('`')?])).unwrap_or("");
+        let (def, drop) = if line.starts_with("PRIMARY KEY") {
+            (line.clone(), "PRIMARY KEY".to_string())
+        } else if let Some(rest) = line.strip_prefix("CONSTRAINT ") {
+            let def = rest[quoted.len()..].trim().to_string();
+            let what = if def.starts_with("FOREIGN KEY") { "FOREIGN KEY" } else { "CONSTRAINT" };
+            (def, format!("{what} {quoted}"))
+        } else if ["KEY ", "UNIQUE KEY ", "FULLTEXT KEY ", "SPATIAL KEY "].iter().any(|k| line.starts_with(k)) {
+            (line.clone(), format!("INDEX {quoted}"))
+        } else {
+            continue;
+        };
+        out.push(Key { name: quoted.trim_matches('`').into(), primary: drop == "PRIMARY KEY", def, add: line.clone(), drop });
+    }
+    out.sort_by_key(|k| k.drop.starts_with("FOREIGN KEY"));
+    out
+}
+
+/// What makes the keys `theirs` of table `t` into `ours`.
+fn key_script(t: &str, ours: &[Key], theirs: &[Key], d: Dialect) -> Vec<String> {
+    let missing: Vec<&Key> = ours.iter().filter(|k| !theirs.iter().any(|o| o.def == k.def)).collect();
+    let gone: Vec<&Key> = theirs.iter().filter(|k| !ours.iter().any(|o| o.def == k.def)).collect();
+    let replaces = |k: &Key, old: &Key| k.primary && old.primary || k.name == old.name && k.primary == old.primary;
+    let mut script = Vec::new();
+    for k in &missing {
+        match gone.iter().find(|old| replaces(k, old)) {
+            // at once: MySQL wants a key on an AUTO_INCREMENT column at any time
+            Some(old) if d == Dialect::MySql && !old.drop.starts_with("FOREIGN KEY") => script.push(format!("ALTER TABLE {t} DROP {}, ADD {}", old.drop, k.add)),
+            Some(old) => script.extend([format!("ALTER TABLE {t} DROP {}", old.drop), format!("ALTER TABLE {t} ADD {}", k.add)]),
+            None => script.push(format!("ALTER TABLE {t} ADD {}", k.add)),
+        }
+    }
+    for old in gone.iter().filter(|old| !missing.iter().any(|k| replaces(k, old))) {
+        script.push(format!("-- ALTER TABLE {t} DROP {}", old.drop));
+    }
+    script
+}
+
 /// What one schema holds; schema names in DDL are replaced by a marker.
 #[derive(Default)]
 pub struct Snapshot {
-    tables: BTreeMap<String, (Vec<ColDef>, String)>,
+    tables: BTreeMap<String, (Vec<ColDef>, String, Vec<Key>)>,
     objects: BTreeMap<(String, String), String>,
 }
 
@@ -58,7 +181,18 @@ pub struct Snapshot {
 fn unqualify(ddl: &str, schema: &str, d: Dialect) -> String {
     let mut s = ddl.to_string();
     for q in [format!("\"{schema}\"."), format!("`{schema}`."), format!("{}.", sql::ident(schema, d)), format!("{schema}.")] {
-        s = s.replace(&q, SCHEMA);
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0;
+        for (i, _) in s.match_indices(&q) {
+            // not the end of a longer name: schema "a" in "data."
+            if !s[..i].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#')) {
+                out.push_str(&s[last..i]);
+                out.push_str(SCHEMA);
+                last = i + q.len();
+            }
+        }
+        out.push_str(&s[last..]);
+        s = out;
     }
     s
 }
@@ -76,16 +210,25 @@ pub fn snapshot(db: &mut dyn Db, schema: &str) -> R<Snapshot> {
     let mut snap = Snapshot::default();
     let cols = db.query(cols_sql(d), &[schema])?;
     for r in 0..cols.rows.len() {
+        let my = d == Dialect::MySql;
+        let (attrs, tail) = if my { crate::ddl::mysql_rest(&cols, r, 5) } else { Default::default() };
         let col = ColDef {
             name: cols.text(r, 1).into(),
             ty: cols.text(r, 2).into(),
             nullable: cols.text(r, 3) != "N",
-            default: cols.text(r, 4).trim().into(),
+            default: if my { crate::ddl::mysql_default(&cols.rows[r][4], cols.text(r, 2), cols.text(r, 6)) } else { cols.text(r, 4).trim().into() },
             pk: false,
+            attrs,
+            tail,
         };
         snap.tables.entry(cols.text(r, 0).to_string()).or_default().0.push(col);
     }
-    for (name, (_, ddl)) in snap.tables.iter_mut() {
+    for (table, key) in keys(db, schema)? {
+        if let Some(t) = snap.tables.get_mut(&table) {
+            t.2.push(key);
+        }
+    }
+    for (name, (_, ddl, keys)) in snap.tables.iter_mut() {
         let text = if d == Dialect::Oracle {
             // the table alone: its indexes and triggers are items of their own
             db.query("SELECT DBMS_METADATA.GET_DDL('TABLE', :1, :2) FROM dual", &[name, schema])?.text(0, 0).to_string()
@@ -93,6 +236,9 @@ pub fn snapshot(db: &mut dyn Db, schema: &str) -> R<Snapshot> {
             db.ddl(&ObjRef { kind: ObjKind::Table, schema: schema.into(), name: name.clone() }).unwrap_or_default()
         };
         *ddl = unqualify(&text, schema, d);
+        if d == Dialect::MySql {
+            *keys = mysql_keys(ddl);
+        }
     }
     // indexes behind primary and unique keys come with their table
     let implied = match d {
@@ -153,10 +299,10 @@ pub fn compare(source: &Snapshot, target: &Snapshot, tschema: &str, d: Dialect) 
     // DBMS_METADATA output starts with a line break and indentation
     let qual = |s: &str| s.trim().replace(SCHEMA, &format!("{}.", sql::ident(tschema, d)));
     let mut out = Vec::new();
-    for (name, (cols, ddl)) in &source.tables {
+    for (name, (cols, ddl, keys)) in &source.tables {
         match target.tables.get(name) {
             None => out.push(Item { kind: "TABLE".into(), name: name.clone(), status: Status::OnlySource, left: qual(ddl), right: String::new(), script: vec![qual(ddl)] }),
-            Some((tcols, tddl)) => {
+            Some((tcols, tddl, tkeys)) => {
                 let t = sql::qualified(tschema, name, d);
                 let mut script = Vec::new();
                 for c in cols {
@@ -168,13 +314,14 @@ pub fn compare(source: &Snapshot, target: &Snapshot, tschema: &str, d: Dialect) 
                 for o in tcols.iter().filter(|o| !cols.iter().any(|c| c.name == o.name)) {
                     script.push(format!("-- ALTER TABLE {t} DROP COLUMN {}", sql::ident(&o.name, d)));
                 }
+                script.extend(key_script(&t, keys, tkeys, d));
                 if !script.is_empty() {
                     out.push(Item { kind: "TABLE".into(), name: name.clone(), status: Status::Different, left: qual(ddl), right: qual(tddl), script });
                 }
             }
         }
     }
-    for (name, (_, ddl)) in target.tables.iter().filter(|(n, _)| !source.tables.contains_key(*n)) {
+    for (name, (_, ddl, _)) in target.tables.iter().filter(|(n, _)| !source.tables.contains_key(*n)) {
         out.push(Item {
             kind: "TABLE".into(),
             name: name.clone(),
@@ -433,7 +580,7 @@ mod tests {
     use super::*;
 
     fn c(name: &str, ty: &str) -> ColDef {
-        ColDef { name: name.into(), ty: ty.into(), nullable: true, default: String::new(), pk: false }
+        ColDef { name: name.into(), ty: ty.into(), nullable: true, ..Default::default() }
     }
 
     #[test]
@@ -509,12 +656,82 @@ mod tests {
     }
 
     #[test]
+    fn keys_of_mysql() {
+        let ours = mysql_keys(&format!(
+            "CREATE TABLE {SCHEMA}`t` (\n  `id` int NOT NULL COMMENT 'PRIMARY KEY (`x`),',\n  PRIMARY KEY (`id`,`a`),\n  UNIQUE KEY `u` (`a`),\n  \
+             CONSTRAINT `t_ibfk_1` FOREIGN KEY (`a`) REFERENCES {SCHEMA}`p` (`id`) ON DELETE CASCADE,\n  KEY `k` (`b`(10) DESC),\n  CONSTRAINT `c` CHECK ((`a` > 0))\n) ENGINE=InnoDB\n KEY `no` (`x`)"
+        ));
+        let theirs = mysql_keys("CREATE TABLE `t` (\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `old` (`b`),\n  KEY `k` (`b`),\n  CONSTRAINT `other` CHECK ((`a` > 0))\n)");
+        assert_eq!(key_script("d.t", &ours, &theirs, Dialect::MySql), [
+            "ALTER TABLE d.t DROP PRIMARY KEY, ADD PRIMARY KEY (`id`,`a`)",
+            "ALTER TABLE d.t ADD UNIQUE KEY `u` (`a`)",
+            "ALTER TABLE d.t DROP INDEX `k`, ADD KEY `k` (`b`(10) DESC)",
+            "ALTER TABLE d.t ADD CONSTRAINT `t_ibfk_1` FOREIGN KEY (`a`) REFERENCES `p` (`id`) ON DELETE CASCADE",
+            "-- ALTER TABLE d.t DROP INDEX `old`",
+        ]);
+    }
+
+    /// Tables that differ in their keys only: found, and the script makes them alike.
+    #[test]
+    #[ignore]
+    fn live_keys() {
+        use crate::db::ConnectParams;
+        let p = |d, port, svc: &str, user: &str, pw: &str| ConnectParams {
+            dialect: Some(d),
+            host: "127.0.0.1".into(),
+            port,
+            service: svc.into(),
+            user: user.into(),
+            password: pw.into(),
+            ..Default::default()
+        };
+        let dbs = [
+            (Dialect::Oracle, p(Dialect::Oracle, 1521, "FREEPDB1", "system", "sysPass1"), "HEMATITE_K1", "HEMATITE_K2",
+             "DROP USER {} CASCADE", "CREATE USER {} IDENTIFIED BY x QUOTA UNLIMITED ON USERS"),
+            (Dialect::Postgres, p(Dialect::Postgres, 5433, "admin", "admin", "admin"), "hematite_k1", "hematite_k2", "DROP SCHEMA {} CASCADE", "CREATE SCHEMA {}"),
+            (Dialect::MySql, p(Dialect::MySql, 3307, "demo", "root", "admin"), "hematite_k1", "hematite_k2", "DROP DATABASE {}", "CREATE DATABASE {}"),
+        ];
+        for (d, params, a, b, drop, create) in dbs {
+            let mut db = crate::db::connect(&params).unwrap().db;
+            for s in [a, b] {
+                let _ = db.exec(&drop.replace("{}", s), &[], 1);
+                db.exec(&create.replace("{}", s), &[], 1).unwrap();
+            }
+            for sql in [
+                format!("CREATE TABLE {a}.p (id INT NOT NULL, a INT NOT NULL, PRIMARY KEY (id), CONSTRAINT p_u UNIQUE (a))"),
+                format!("CREATE TABLE {a}.c (id INT NOT NULL, p INT, n INT, PRIMARY KEY (id, n), CONSTRAINT c_n CHECK (n > 0), CONSTRAINT c_fk FOREIGN KEY (p) REFERENCES {a}.p (id) ON DELETE CASCADE)"),
+                format!("CREATE TABLE {b}.p (id INT NOT NULL, a INT NOT NULL, PRIMARY KEY (id))"),
+                format!("CREATE TABLE {b}.c (id INT NOT NULL, p INT, n INT NOT NULL, PRIMARY KEY (id), CONSTRAINT c_n CHECK (n > 1), CONSTRAINT c_x UNIQUE (p, n))"),
+            ] {
+                db.exec(&sql, &[], 1).unwrap_or_else(|e| panic!("{d:?}: {}\n{sql}", e.msg));
+            }
+            let mut diff = || compare(&snapshot(db.as_mut(), a).unwrap(), &snapshot(db.as_mut(), b).unwrap(), b, d);
+            let items = diff();
+            let tables: Vec<String> = items.iter().map(|i| i.name.to_lowercase()).collect();
+            assert_eq!(tables, ["c", "p"], "{d:?}");
+            let text = script(&items, &[true, true], d, b);
+            assert_eq!(text.matches("-- ALTER TABLE").count(), 1, "only the extra key is a commented drop: {text}");
+            // with the drop as well, nothing is left
+            let text = text.replace("-- ALTER", "ALTER");
+            for st in sql::split(&text, d) {
+                let stmt = st.text(&text);
+                db.exec(stmt, &[], 1).unwrap_or_else(|e| panic!("{d:?}: {}\n{stmt}", e.msg));
+            }
+            let left: Vec<String> = compare(&snapshot(db.as_mut(), a).unwrap(), &snapshot(db.as_mut(), b).unwrap(), b, d).into_iter().flat_map(|i| i.script).collect();
+            for s in [a, b] {
+                db.exec(&drop.replace("{}", s), &[], 1).unwrap();
+            }
+            assert!(left.is_empty(), "{d:?}: {left:?}");
+        }
+    }
+
+    #[test]
     fn differences_and_script() {
         let mut a = Snapshot::default();
         let mut b = Snapshot::default();
-        a.tables.insert("T".into(), (vec![c("ID", "NUMBER"), c("NAME", "VARCHAR2(30)")], format!("CREATE TABLE {SCHEMA}\"T\" (...)")));
-        b.tables.insert("T".into(), (vec![c("ID", "NUMBER"), c("OLD", "DATE")], String::new()));
-        a.tables.insert("NEW".into(), (vec![c("X", "NUMBER")], format!("CREATE TABLE {SCHEMA}\"NEW\" (X NUMBER)")));
+        a.tables.insert("T".into(), (vec![c("ID", "NUMBER"), c("NAME", "VARCHAR2(30)")], format!("CREATE TABLE {SCHEMA}\"T\" (...)"), Vec::new()));
+        b.tables.insert("T".into(), (vec![c("ID", "NUMBER"), c("OLD", "DATE")], String::new(), Vec::new()));
+        a.tables.insert("NEW".into(), (vec![c("X", "NUMBER")], format!("CREATE TABLE {SCHEMA}\"NEW\" (X NUMBER)"), Vec::new()));
         a.objects.insert(("VIEW".into(), "V".into()), format!("CREATE OR REPLACE VIEW {SCHEMA}V AS SELECT 1 FROM dual"));
         b.objects.insert(("VIEW".into(), "V".into()), format!("CREATE OR REPLACE VIEW {SCHEMA}V AS  SELECT 1 FROM dual"));
         b.objects.insert(("PROCEDURE".into(), "GONE".into()), "x".into());
@@ -528,5 +745,6 @@ mod tests {
         assert!(s.contains("-- ALTER TABLE DEV.T DROP COLUMN OLD"), "{s}");
         assert!(!s.contains("GONE"), "drops are not picked");
         assert_eq!(unqualify("CREATE TABLE \"SCOTT\".\"T\" (A REFERENCES SCOTT.U)", "SCOTT", Dialect::Oracle), format!("CREATE TABLE {SCHEMA}\"T\" (A REFERENCES {SCHEMA}U)"));
+        assert_eq!(unqualify("select a.x, data.y", "a", Dialect::Postgres), format!("select {SCHEMA}x, data.y"));
     }
 }
