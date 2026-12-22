@@ -132,10 +132,74 @@ impl ConnConfig {
     pub fn summary(&self) -> String {
         let p = &self.params;
         if !p.connect_string.trim().is_empty() {
-            return format!("{}@{}", p.user, p.connect_string.trim());
+            let url = split_password(&p.connect_string).map_or_else(|| p.connect_string.trim().to_string(), |(url, _)| url);
+            return format!("{}@{url}", p.user);
         }
         format!("{}@{}:{}/{}", p.user, p.host, p.port, p.service)
     }
+}
+
+/// A connection URL, or PostgreSQL's `key=value` list, without the password in it; and that password.
+pub fn split_password(s: &str) -> Option<(String, String)> {
+    let s = s.trim();
+    let url = s.split_once("://");
+    if let Some((scheme, rest)) = url {
+        // an @ in the password belongs in %40; where it is not, the last one before the path ends it
+        let host = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let path = rest.find('?').unwrap_or(rest.len());
+        let at = rest[..host].rfind('@').or_else(|| rest[..path].find('@'));
+        if let Some((user, password)) = at.and_then(|at| rest[..at].split_once(':')) {
+            return Some((format!("{scheme}://{user}{}", &rest[at.unwrap_or(0)..]), percent_decode(password)));
+        }
+    }
+    // password=... as a parameter
+    let lower = s.to_ascii_lowercase();
+    let (at, _) = lower.match_indices("password").find(|(i, _)| {
+        s[..*i].chars().next_back().is_none_or(|c| if url.is_some() { matches!(c, '?' | '&') } else { c.is_whitespace() })
+            && s[i + 8..].trim_start().starts_with('=')
+    })?;
+    let value = at + 8 + s[at + 8..].find('=')? + 1;
+    let (end, password) = if url.is_some() {
+        let end = s[value..].find(['&', '#']).map_or(s.len(), |e| value + e);
+        (end, percent_decode(&s[value..end]))
+    } else {
+        let value = s.len() - s[value..].trim_start().len();
+        let quoted = s[value..].starts_with('\'');
+        let (mut end, mut password) = (s.len(), String::new());
+        let mut chars = s[value..].char_indices().skip(usize::from(quoted));
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => password.extend(chars.next().map(|(_, c)| c)),
+                '\'' if quoted => {
+                    end = value + i + 1;
+                    break;
+                }
+                c if !quoted && c.is_whitespace() => {
+                    end = value + i;
+                    break;
+                }
+                c => password.push(c),
+            }
+        }
+        (end, password)
+    };
+    // with the separator behind it, or else the one in front
+    let rest = s[end..].trim_start_matches(|c: char| c == '&' || c.is_whitespace());
+    let left = format!("{}{rest}", &s[..at]);
+    Some((left.trim_end_matches(|c: char| rest.is_empty() && (c == '&' || c == '?' || c.is_whitespace())).to_string(), password))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match s.get(i + 1..i + 3).filter(|_| b[i] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(c) => (out.push(c), i += 3),
+            None => (out.push(b[i]), i += 1),
+        };
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn new_id() -> String {
@@ -170,6 +234,8 @@ impl ThemePref {
 pub enum Design {
     #[default]
     Original,
+    /// Also read for a design this version does not know, or all settings would be lost.
+    #[serde(other)]
     Graphite,
 }
 
@@ -290,9 +356,9 @@ pub struct Store {
 
 const HISTORY_KEEP: usize = 5000;
 
-fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
-    match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+pub fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
+    match std::fs::read(path) {
+        Ok(s) => serde_json::from_slice(&s).unwrap_or_else(|e| {
             // keep the unreadable file instead of overwriting it later
             let _ = std::fs::copy(path, path.with_extension("json.broken"));
             eprintln!("hematite: {}: {e}", path.display());
@@ -325,6 +391,42 @@ impl Store {
         }
     }
 
+    /// Take the passwords out of the files that earlier versions left them in: connection URLs go
+    /// without, theirs into the keyring, and the history hides them.
+    pub fn clean_passwords(&mut self) {
+        let mut moved = false;
+        for c in &mut self.conns {
+            // one the keyring refuses stays, or it would be lost
+            if let Some((url, password)) = split_password(&c.params.connect_string)
+                && (password_get(&c.id).is_some() || password_set(&c.id, &c.name, &password).is_ok())
+            {
+                (c.params.connect_string, c.save_password, moved) = (url, true, true);
+                // a name made from the URL has it too
+                c.name = split_password(&c.name).map_or_else(|| c.name.clone(), |(name, _)| name);
+            }
+        }
+        if moved && let Err(e) = self.save_conns() {
+            eprintln!("hematite: connections.json: {e}");
+        }
+        // lines too old to be loaded go: they were not looked at
+        let mut hidden = std::fs::read_to_string(data_dir().join("history.jsonl")).is_ok_and(|t| t.lines().count() > HISTORY_KEEP);
+        for h in &mut self.history {
+            let conn = split_password(&h.conn).map_or_else(|| h.conn.clone(), |(conn, _)| conn);
+            let d = self.conns.iter().find(|c| conn.starts_with(&c.name)).map_or(Dialect::Oracle, ConnConfig::dialect);
+            let sql = crate::sql::hide_passwords(&h.sql, d);
+            hidden |= sql != h.sql || conn != h.conn;
+            (h.sql, h.conn) = (sql, conn);
+        }
+        if hidden {
+            self.write_history();
+        }
+    }
+
+    fn write_history(&self) {
+        let text: String = self.history.iter().map(|h| serde_json::to_string(h).unwrap_or_default() + "\n").collect();
+        let _ = write_atomic(&data_dir().join("history.jsonl"), text.as_bytes());
+    }
+
     pub fn save_conns(&self) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(&self.conns).map_err(|e| e.to_string())?;
         write_atomic(&config_dir().join("connections.json"), &json).map_err(|e| e.to_string())
@@ -346,9 +448,7 @@ impl Store {
         if self.history.len() > HISTORY_KEEP * 2 {
             // compact the file once it holds twice what we keep
             self.history.drain(..self.history.len() - HISTORY_KEEP);
-            let text: String =
-                self.history.iter().map(|h| serde_json::to_string(h).unwrap_or_default() + "\n").collect();
-            let _ = write_atomic(&path, text.as_bytes());
+            self.write_history();
         }
     }
 
@@ -370,6 +470,25 @@ pub fn load_sheets() -> Vec<SavedSheet> {
 pub fn save_sheets(sheets: &[SavedSheet]) {
     if let Ok(json) = serde_json::to_vec(sheets) {
         let _ = write_atomic(&data_dir().join("worksheets.json"), &json);
+    }
+}
+
+/// An open PDF, to come back with the worksheets.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SavedPdf {
+    pub path: PathBuf,
+    /// Counts from 0.
+    pub page: usize,
+    pub beside: bool,
+}
+
+pub fn load_pdfs() -> Vec<SavedPdf> {
+    read_json(&data_dir().join("pdfs.json"))
+}
+
+pub fn save_pdfs(pdfs: &[SavedPdf]) {
+    if let Ok(json) = serde_json::to_vec(pdfs) {
+        let _ = write_atomic(&data_dir().join("pdfs.json"), &json);
     }
 }
 
@@ -713,6 +832,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_design_keeps_the_other_settings() {
+        let s: Settings = serde_json::from_str(r#"{"design":"Later","fetch_size":77}"#).unwrap();
+        assert_eq!((s.design, s.fetch_size), (Design::Graphite, 77));
+        let s: Settings = serde_json::from_str(r#"{"design":"Original"}"#).unwrap();
+        assert_eq!(s.design, Design::Original);
+    }
+
+    #[test]
     fn jdbc_urls() {
         let mut p = ConnectParams::default();
         parse_jdbc("jdbc:oracle:thin:@//db.example.org:1522/PDB1", &mut p);
@@ -723,6 +850,29 @@ mod tests {
         let mut p = ConnectParams::default();
         parse_jdbc("jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=h)))", &mut p);
         assert_eq!(p.connect_string, "(DESCRIPTION=(ADDRESS=(HOST=h)))");
+    }
+
+    #[test]
+    fn passwords_leave_the_url() {
+        for (url, left, password) in [
+            ("postgres://demo:s%40c%2F1@h:5432/db?sslmode=require", "postgres://demo@h:5432/db?sslmode=require", "s@c/1"),
+            ("mysql://root:a:b@h/db", "mysql://root@h/db", "a:b"),
+            ("mysql://root:p@ss@h/db", "mysql://root@h/db", "p@ss"),
+            ("postgres://u:p/w@h/db", "postgres://u@h/db", "p/w"),
+            ("postgresql://h/db?user=u&password=x&sslmode=require", "postgresql://h/db?user=u&sslmode=require", "x"),
+            ("postgresql://h/db?password=x", "postgresql://h/db", "x"),
+            ("host=h password = 'a \\'b' user=u", "host=h user=u", "a 'b"),
+            ("host=h password=x", "host=h", "x"),
+        ] {
+            assert_eq!(split_password(url), Some((left.into(), password.into())), "{url}");
+            assert_eq!(split_password(left), None, "{left}");
+        }
+        for url in ["sales_high", "//h:1521/svc", "postgres://u@h/db", "(DESCRIPTION=(HOST=h))", "tcps://h:1522/s?wallet_location=/x", "mysql://h:3306/db?x=a@b"] {
+            assert_eq!(split_password(url), None, "{url}");
+        }
+        let mut c = ConnConfig::new(Dialect::Postgres);
+        (c.params.user, c.params.connect_string) = ("u".into(), "postgres://u:secret@h/db".into());
+        assert_eq!(c.summary(), "u@postgres://u@h/db");
     }
 
     #[test]

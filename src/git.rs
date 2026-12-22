@@ -36,6 +36,17 @@ fn parse_status(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Commit the given files (status letters, path) and nothing else.
+fn commit(dir: &Path, files: &[(String, String)], msg: &str) -> R<String> {
+    // `git add` does not know a deletion that is already staged
+    let add: Vec<&str> = files.iter().filter(|f| f.0 != "D ").map(|f| f.1.as_str()).collect();
+    if !add.is_empty() {
+        git(dir, &[&["add", "--all", "--"], add.as_slice()].concat())?;
+    }
+    let all: Vec<&str> = files.iter().map(|f| f.1.as_str()).collect();
+    git(dir, &[&["commit", "-m", msg, "--"], all.as_slice()].concat())
+}
+
 struct Status {
     /// The repository's top folder: the paths count from there.
     root: PathBuf,
@@ -46,7 +57,7 @@ struct Status {
 fn status(dir: &Path) -> R<Status> {
     let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|_| "(no commits yet)".into()).trim().to_string();
     let root = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let files = parse_status(&git(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?);
+    let files = parse_status(&git(dir, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?);
     Ok(Status { root: root.trim_end().into(), branch, files })
 }
 
@@ -94,6 +105,17 @@ impl GitView {
         self.action = Some(Task::spawn(ctx, move || f(&dir)));
     }
 
+    fn show_diff(&mut self, ctx: &egui::Context) {
+        let Some((code, path, _)) = self.selected.and_then(|i| self.files.get(i)).cloned() else { return };
+        let dir = self.dir.clone();
+        self.diff_task = Some(Task::spawn(ctx, move || {
+            if code == "??" {
+                return std::fs::read_to_string(dir.join(&path)).map(|t| t.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n")).map_err(|e| DbError::new(e.to_string()));
+            }
+            git(&dir, &["diff", "HEAD", "--", &path]).or_else(|_| git(&dir, &["diff", "--cached", "--", &path]))
+        }));
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, st: &mut State) {
         let ctx = ui.ctx().clone();
         if self.load.is_none() && self.branch.is_empty() && self.error.is_none() {
@@ -115,6 +137,8 @@ impl GitView {
                     self.selected = self.files.iter().position(|f| Some(&f.1) == shown.as_ref());
                     if self.selected.is_none() {
                         self.diff.clear();
+                    } else {
+                        self.show_diff(&ctx);
                     }
                     self.error = None;
                 }
@@ -193,30 +217,16 @@ impl GitView {
             });
             if let Some(i) = open_diff {
                 self.selected = Some(i);
-                let (code, path) = (self.files[i].0.clone(), self.files[i].1.clone());
-                let dir = self.dir.clone();
-                self.diff_task = Some(Task::spawn(&ctx, move || {
-                    if code == "??" {
-                        return std::fs::read_to_string(dir.join(&path)).map(|t| t.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n")).map_err(|e| DbError::new(e.to_string()));
-                    }
-                    git(&dir, &["diff", "HEAD", "--", &path]).or_else(|_| git(&dir, &["diff", "--cached", "--", &path]))
-                }));
+                self.show_diff(&ctx);
             }
             ui.horizontal(|ui| {
                 ui.add(crate::theme::line_edit(&mut self.message).hint_text("Commit message").desired_width(420.0));
-                let picked: Vec<String> = self.files.iter().filter(|f| f.2).map(|f| f.1.clone()).collect();
+                let picked: Vec<(String, String)> = self.files.iter().filter(|f| f.2).map(|f| (f.0.clone(), f.1.clone())).collect();
                 let ok = !busy && !picked.is_empty() && !self.message.trim().is_empty();
                 if ui.add_enabled(ok, egui::Button::new(RichText::new(format!("{}  Commit {}", icon::CHECK, picked.len())).color(p.on_accent)).fill(p.accent)).clicked() {
                     let msg = self.message.trim().to_string();
                     self.sent = std::mem::take(&mut self.message);
-                    self.run(&ctx, move |d| {
-                        let mut args = vec!["add", "--all", "--"];
-                        args.extend(picked.iter().map(String::as_str));
-                        git(d, &args)?;
-                        let mut args = vec!["commit", "-m", &msg, "--"];
-                        args.extend(picked.iter().map(String::as_str));
-                        git(d, &args)
-                    });
+                    self.run(&ctx, move |d| commit(d, &picked, &msg));
                 }
             });
             ui.separator();
@@ -258,8 +268,17 @@ mod tests {
         std::fs::write(dir.join("q.sql"), "select 1 from dual;\n").unwrap();
         let s = status(&dir).unwrap();
         assert_eq!(s.files, [("??".to_string(), "q.sql".to_string())]);
-        git(&dir, &["add", "--all", "--", "q.sql"]).unwrap();
-        git(&dir, &["commit", "-q", "-m", "first", "--", "q.sql"]).unwrap();
+        commit(&dir, &s.files, "first").unwrap();
+        assert!(status(&dir).unwrap().files.is_empty());
+        // a staged rename: the old path goes with the new one
+        git(&dir, &["mv", "q.sql", "[q].sql"]).unwrap();
+        let s = status(&dir).unwrap();
+        assert_eq!(s.files.len(), 2, "{:?}", s.files);
+        commit(&dir, &s.files, "second").unwrap();
+        assert!(status(&dir).unwrap().files.is_empty());
+        // a staged deletion on its own
+        git(&dir, &["rm", "-q", "[q].sql"]).unwrap();
+        commit(&dir, &status(&dir).unwrap().files, "third").unwrap();
         assert!(status(&dir).unwrap().files.is_empty());
         // opened in a folder below: paths still count from the top
         std::fs::create_dir(dir.join("sub")).unwrap();

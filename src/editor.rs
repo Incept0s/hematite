@@ -245,7 +245,7 @@ impl Editor {
         let (a, b) = self.selected_lines();
         let lines: Vec<&str> = self.text[a..b].split('\n').collect();
         let all = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with("--"));
-        let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+        let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start_matches([' ', '\t']).len()).min().unwrap_or(0);
         self.map_lines(|l| {
             if l.trim().is_empty() {
                 l.to_string()
@@ -261,7 +261,9 @@ impl Editor {
 
     fn indent(&mut self, out: bool) {
         self.map_lines(|l| {
-            if out {
+            if out && l.starts_with('\t') {
+                l[1..].to_string()
+            } else if out {
                 let n = l.len() - l.trim_start_matches(' ').len();
                 l[n.min(4)..].to_string()
             } else if l.is_empty() {
@@ -318,7 +320,9 @@ impl Editor {
         let Some(item) = c.items.get(c.sel).filter(|i| i.kind != CompKind::Loading) else { return };
         let (req, start) = self.completion_context();
         let lower = !req.prefix.is_empty() && req.prefix == req.prefix.to_lowercase();
-        let text = if lower && item.text == item.text.to_uppercase() { item.text.to_lowercase() } else { item.text.clone() };
+        // names come as they have to be written
+        let word = matches!(item.kind, CompKind::Keyword | CompKind::Function);
+        let text = if lower && word { item.text.to_lowercase() } else { item.text.clone() };
         let cur = self.cursor_byte();
         self.replace_bytes(start, cur, &text, start + text.len(), start + text.len());
     }
@@ -399,7 +403,7 @@ impl Editor {
 
     fn find_bar(&mut self, ui: &mut egui::Ui) {
         let mut close = false;
-        let (mut next, mut prev, mut rep, mut rep_all) = (false, false, false, false);
+        let (mut next, mut prev, mut rep, mut rep_all, mut again) = (false, false, false, false, false);
         let Some(f) = self.find.as_mut() else { return };
         // in line with the toolbar above it
         let pad = egui::Margin { left: theme::CONTENT_PAD, right: theme::CONTENT_PAD, top: 0, bottom: 4 };
@@ -414,11 +418,10 @@ impl Editor {
                 prev = !next;
                 r.request_focus();
             }
-            if r.changed() {
-                next = true;
-            }
+            again |= r.changed();
             if ui.add(egui::Button::new("Aa").selected(f.case)).on_hover_text("Match case").clicked() {
                 f.case = !f.case;
+                again = true;
             }
             if ui.button(icon::ARROW_UP).on_hover_text("Previous (Shift+Enter)").clicked() {
                 prev = true;
@@ -439,7 +442,12 @@ impl Editor {
                 close = true;
             }
         }));
-        if next {
+        if again {
+            // a longer query may still match where the last one did
+            let a = self.selection_bytes().map_or(self.cursor_byte(), |(a, _)| a);
+            self.select_bytes(a, a);
+        }
+        if next || again {
             self.find_next(true);
         } else if prev {
             self.find_next(false);
@@ -692,6 +700,15 @@ impl Editor {
                 let wave = (0..=n).map(|i| egui::pos2(a.left() + i as f32 * 2.0, y + (i % 2) as f32 * 2.0)).collect();
                 code.add(egui::Shape::line(wave, egui::Stroke::new(1.2, p.err)));
             }
+            // while the find field has the focus, egui does not paint the selection, which is the match
+            if self.find.is_some() && !te.response.has_focus() && self.sel.0 != self.sel.1 {
+                let at = |c: usize| te.galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
+                let (a, b) = (at(self.sel.0.min(self.sel.1)), at(self.sel.0.max(self.sel.1)));
+                if a.top() == b.top() {
+                    let shown = clip.with_min_x(gutter_rect.right());
+                    tints.push(egui::Shape::rect_filled(egui::Rect::from_min_max(a.left_top(), b.right_bottom()).intersect(shown), 2.0, ui.visuals().selection.bg_fill));
+                }
+            }
             ui.painter().set(tint_idx, egui::Shape::Vec(tints));
             if let Some(c) = scroll_to {
                 let r = te.galley.pos_from_cursor(CCursor::new(c)).translate(gpos.to_vec2());
@@ -853,6 +870,13 @@ mod tests {
         let mut e = ed("a\nb", 0, 3);
         e.indent(false);
         assert_eq!(e.text, "    a\n    b");
+        let mut e = ed("\ta\n    b", 0, 8);
+        e.indent(true);
+        assert_eq!(e.text, "a\nb");
+        // a no-break space is no indent, and more than one byte
+        let mut e = ed("  a\n\u{a0}\u{a0}b", 0, 7);
+        e.toggle_comment();
+        assert_eq!(e.text, "--   a\n-- \u{a0}\u{a0}b");
         let mut e = ed("select", 0, 6);
         e.cycle_case();
         assert_eq!(e.text, "Select");

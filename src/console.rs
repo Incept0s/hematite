@@ -43,6 +43,19 @@ pub fn connect_line(p: &ConnectParams) -> String {
     format!("connect {}/\"{}\"@{target}{role}", p.user, p.password.replace('"', ""))
 }
 
+/// Output kept on screen, in bytes.
+const KEEP: usize = 400_000;
+
+/// Drop whole lines from the front until `s` is no longer than `max`.
+fn keep_tail(s: &mut String, max: usize) {
+    if s.len() > max {
+        // some more than needed, so this does not happen at every line
+        let cut = s.len() - max + max / 10;
+        let end = s.as_bytes()[cut..].iter().position(|&b| b == b'\n').map_or(s.len(), |i| cut + i + 1);
+        s.drain(..end);
+    }
+}
+
 pub struct ConsoleView {
     pub id: u64,
     pub conn: String,
@@ -51,13 +64,15 @@ pub struct ConsoleView {
     out: Arc<Mutex<String>>,
     input: String,
     history: Vec<String>,
+    /// The entry of `history` that the arrow keys show; its length: a new line.
+    recalled: usize,
     error: Option<String>,
     download: Option<crate::db::Task<PathBuf>>,
 }
 
 impl ConsoleView {
     pub fn new(conn: String, st: &State) -> ConsoleView {
-        let mut c = ConsoleView { id: crate::app::next_id(), conn, child: None, stdin: None, out: Arc::default(), input: String::new(), history: Vec::new(), error: None, download: None };
+        let mut c = ConsoleView { id: crate::app::next_id(), conn, child: None, stdin: None, out: Arc::default(), input: String::new(), history: Vec::new(), recalled: 0, error: None, download: None };
         c.start(st);
         c
     }
@@ -78,9 +93,14 @@ impl ConsoleView {
                 for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
                     let out = self.out.clone();
                     std::thread::spawn(move || {
-                        for line in std::io::BufReader::new(pipe).lines() {
-                            let Ok(line) = line else { break };
-                            out.lock().unwrap().push_str(&format!("{line}\n"));
+                        // bytes, not `lines()`: that stops at the first one that is not UTF-8
+                        let mut pipe = std::io::BufReader::new(pipe);
+                        let mut line = Vec::new();
+                        while pipe.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                            let mut out = out.lock().unwrap();
+                            out.push_str(&String::from_utf8_lossy(&line).replace('\r', ""));
+                            keep_tail(&mut out, KEEP);
+                            line.clear();
                         }
                     });
                 }
@@ -109,6 +129,7 @@ impl ConsoleView {
             self.out.lock().unwrap().push_str(&format!("-- SQLcl ended ({status})\n"));
             self.child = None;
             self.stdin = None;
+            self.error = Some("SQLcl has ended.".into()); // with a button to start it again
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         if let Some(r) = self.download.as_mut().and_then(|t| t.poll()) {
@@ -157,11 +178,18 @@ impl ConsoleView {
                     let line = std::mem::take(&mut self.input);
                     self.out.lock().unwrap().push_str(&format!("SQL> {line}\n"));
                     self.send_raw(&line);
-                    self.history.push(line);
+                    if !line.trim().is_empty() {
+                        self.history.push(line);
+                    }
+                    self.recalled = self.history.len();
                     r.request_focus();
                 }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && let Some(last) = self.history.last() {
-                    self.input = last.clone();
+                if r.has_focus() {
+                    let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+                    if up || down {
+                        self.recalled = if up { self.recalled.saturating_sub(1) } else { (self.recalled + 1).min(self.history.len()) };
+                        self.input = self.history.get(self.recalled).cloned().unwrap_or_default();
+                    }
                 }
             });
         });
@@ -173,6 +201,7 @@ impl Drop for ConsoleView {
         if let Some(mut c) = self.child.take() {
             self.send_raw("exit");
             let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }
@@ -180,6 +209,16 @@ impl Drop for ConsoleView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_keeps_its_end() {
+        let mut s = "äöü\n".repeat(100);
+        keep_tail(&mut s, 200);
+        assert!(s.len() <= 200 && s.starts_with("äöü\n") && s.ends_with("äöü\n"));
+        let mut s = "ä".repeat(200);
+        keep_tail(&mut s, 101);
+        assert_eq!(s, "");
+    }
 
     #[test]
     fn connect_lines() {

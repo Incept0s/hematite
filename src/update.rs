@@ -163,7 +163,11 @@ fn replace_file(new: &Path, target: &Path) -> R<()> {
 /// Download the release file for `kind`, check it against SHA256SUMS and install it.
 /// `exe` is the path this copy started from.
 pub fn install(rel: &Release, kind: Kind, exe: &Path) -> R<()> {
-    install_in(rel, kind, exe, &store::data_dir().join("update"))
+    install_in(rel, kind, exe, &download_dir())
+}
+
+fn download_dir() -> PathBuf {
+    store::data_dir().join("update")
 }
 
 /// `install` with its download folder; `dir` is emptied first.
@@ -180,16 +184,8 @@ fn install_in(rel: &Release, kind: Kind, exe: &Path, dir: &Path) -> R<()> {
         return Err(DbError::new("The download does not match its checksum; nothing was changed."));
     }
     match kind {
-        Kind::Msi => {
-            // the running exe is locked: the installer starts after this process has quit, then opens the new version
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let script = format!("/c ping -n 3 127.0.0.1 >nul & msiexec /i \"{}\" /passive /norestart & start \"\" \"{}\"", file.display(), exe.display());
-                store::command("cmd").raw_arg(script).spawn().map_err(io)?;
-            }
-            Ok(())
-        }
+        // installed by `restart`, once Hematite has quit
+        Kind::Msi => Ok(()),
         Kind::MacApp => {
             let bundle = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).ok_or_else(|| DbError::new("Hematite.app not found."))?;
             let mnt = dir.join("mnt");
@@ -227,10 +223,18 @@ fn install_in(rel: &Release, kind: Kind, exe: &Path, dir: &Path) -> R<()> {
 }
 
 /// Start the installed new version in place of this process.
-pub fn restart(kind: Kind, exe: &Path) {
+fn restart(kind: Kind, exe: &Path) {
     match kind {
-        // the installer opens the new version itself
-        Kind::Msi => std::process::exit(0),
+        Kind::Msi => {
+            // the running exe is locked: the installer starts after this process has quit, then opens the new version
+            #[cfg(windows)]
+            if let Some(file) = std::fs::read_dir(download_dir()).ok().and_then(|d| d.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "msi"))) {
+                use std::os::windows::process::CommandExt;
+                let script = format!("/c ping -n 3 127.0.0.1 >nul & msiexec /i \"{}\" /passive /norestart & start \"\" \"{}\"", file.display(), exe.display());
+                let _ = store::command("cmd").raw_arg(script).spawn();
+            }
+            std::process::exit(0)
+        }
         Kind::MacApp => {
             if let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
                 let _ = store::command("open").arg("-n").arg(bundle).spawn();
@@ -283,6 +287,8 @@ pub struct Updater {
     pub available: Option<Release>,
     /// The last check's outcome, for the Settings window.
     pub status: String,
+    /// The new version is in place: restart into it.
+    pub installed: bool,
     notified: String,
 }
 
@@ -298,8 +304,15 @@ impl Updater {
             install: None,
             available: None,
             status: String::new(),
+            installed: false,
             notified: String::new(),
         }
+    }
+
+    /// Starts the version just installed.
+    pub fn relaunch(&self) -> Box<dyn FnOnce()> {
+        let (kind, exe) = (self.kind, self.exe.clone());
+        Box::new(move || restart(kind, &exe))
     }
 
     pub fn busy(&self) -> bool {
@@ -334,7 +347,14 @@ impl Updater {
         if let Some(r) = self.install.as_mut().and_then(|t| t.poll()) {
             self.install = None;
             match r {
-                Ok(()) => restart(self.kind, &self.exe),
+                Ok(()) => {
+                    self.installed = true;
+                    // for those who call the restart off; Windows installs during it
+                    self.status = match self.kind {
+                        Kind::Msi => "The update installs when Hematite restarts: press Update now again.".into(),
+                        _ => "The update is installed. It takes effect the next time Hematite starts.".into(),
+                    };
+                }
                 Err(e) => self.status = e.msg,
             }
         }

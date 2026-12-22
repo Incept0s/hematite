@@ -10,7 +10,7 @@ use crate::tree::ConnTree;
 use crate::worksheet::Worksheet;
 use egui::{Key, Modifiers, RichText};
 use egui_dock::tab_viewer::OnCloseResponse;
-use egui_dock::{DockArea, DockState, TabViewer};
+use egui_dock::{DockArea, DockState, Node, NodePath, Split, TabViewer};
 use egui_phosphor::bold as icon;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,6 +30,8 @@ pub struct Live {
     pub password: String,
     /// The user answered the password prompt (an empty password is valid).
     password_asked: bool,
+    /// The server refused the password: ask instead of taking it from the keyring again.
+    password_rejected: bool,
     pub error: Option<String>,
     pub tx_pending: bool,
     /// Rows changed in the open transaction, and whether something else changed too (PL/SQL, DDL).
@@ -53,6 +55,9 @@ impl Live {
         self.tree.invalidate();
         self.names = None;
         self.columns.clear();
+        // answers still on their way are from before the change
+        self.names_task = None;
+        self.col_tasks.clear();
     }
 
     /// A step of the open transaction changed `rows` rows (`None`: it cannot be told).
@@ -109,9 +114,16 @@ pub enum Action {
     DeleteConn(String),
     ClearHistory,
     CloseTab(u64),
+    /// Switch a worksheet to a connection, ending the session of its own.
+    SetConn { sheet: u64, conn: String },
+    /// Save a worksheet over a file that was changed elsewhere.
+    OverwriteFile(u64),
+    FocusTab(u64),
     InsertText(String),
     RunSql { conn: String, sql: String, refresh: Option<(String, crate::db::ObjKind)> },
     OpenFile,
+    /// Put a PDF beside the code, or over the full page as a tab with it.
+    PlacePdf { id: u64, beside: bool },
     /// Import a file into `table`, or into a new table when `None`.
     Import { conn: String, schema: String, table: Option<String> },
     /// Create dialog for a table, view, index or sequence (index: on `table`).
@@ -277,6 +289,7 @@ impl State {
         }
         if live.password.is_empty()
             && cfg.save_password
+            && !live.password_rejected
             && let Some(pw) = store::password_get(store::base_id(id))
         {
             live.password = pw;
@@ -315,7 +328,9 @@ impl State {
             l.tx_end(false);
             l.tree = ConnTree::default();
             l.names = None;
+            l.names_task = None;
             l.columns.clear();
+            l.col_tasks.clear();
         }
         self.inspect.take_if(|(c, _)| c == id);
     }
@@ -398,10 +413,15 @@ impl State {
             Some(false) => live.tx_end(!matches!(word.as_str(), "ROLLBACK" | "ABORT")),
             None => {}
         }
+        let end = (tx == Some(true) && rows.is_some_and(|n| n > 0)).then_some(live.tx_ends.len());
         if matches!(word.as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME") {
             live.reload();
+            // a worksheet with a session of its own: the tree shows the connection's
+            if let Some(base) = self.conns.get_mut(store::base_id(id)) {
+                base.reload();
+            }
         }
-        (tx == Some(true) && rows.is_some_and(|n| n > 0)).then_some(live.tx_ends.len())
+        end
     }
 
     /// Object names for completion, loaded once per connection.
@@ -467,7 +487,8 @@ impl State {
                     Err(e) => {
                         live.then.clear();
                         live.error = Some(e.msg.clone());
-                        if e.msg.contains("ORA-01017") || e.msg.contains("password authentication failed") {
+                        if ["ORA-01017", "password authentication failed", "SQLSTATE 28P01", "ERROR 1045"].iter().any(|m| e.msg.contains(m)) {
+                            live.password_rejected = true;
                             live.password.clear();
                             live.password_asked = false;
                         }
@@ -501,7 +522,14 @@ impl State {
             for k in done {
                 live.col_tasks.remove(&k);
             }
+            let pending = live.tree.pending.len();
             let errors = live.tree.poll();
+            if live.tree.pending.len() < pending {
+                // dropped or compiled from the tree: completion learns it too
+                (live.names, live.names_task) = (None, None);
+                live.columns.clear();
+                live.col_tasks.clear();
+            }
             for e in errors {
                 self.toast(e, ToastKind::Error);
             }
@@ -520,6 +548,7 @@ pub enum Tab {
     Git(Box<crate::git::GitView>),
     Console(Box<crate::console::ConsoleView>),
     Debug(Box<crate::debugger::DebugView>),
+    Pdf(Box<crate::pdf::PdfView>),
 }
 
 impl Tab {
@@ -534,6 +563,7 @@ impl Tab {
             Tab::Git(g) => g.id,
             Tab::Console(c) => c.id,
             Tab::Debug(d) => d.id,
+            Tab::Pdf(v) => v.id,
         }
     }
 
@@ -545,9 +575,18 @@ impl Tab {
             Tab::Diagram(g) => Some(&g.conn),
             Tab::Compare(c) => Some(&c.src_conn),
             Tab::Notebook(n) => n.conn.as_deref(),
-            Tab::Git(_) => None,
+            Tab::Git(_) | Tab::Pdf(_) => None,
             Tab::Console(c) => Some(&c.conn),
             Tab::Debug(d) => Some(&d.conn),
+        }
+    }
+
+    /// The connection on which the tab's own SQL is running.
+    fn running_on(&self) -> Option<&str> {
+        match self {
+            Tab::Sheet(w) => w.running_on(),
+            Tab::Notebook(n) => n.running_on(),
+            _ => None,
         }
     }
 }
@@ -564,6 +603,7 @@ impl State {
             Tab::Git(g) => g.ui(ui, self),
             Tab::Console(c) => c.ui(ui, self),
             Tab::Debug(d) => d.ui(ui, self),
+            Tab::Pdf(v) => v.ui(ui, self),
         }
     }
 }
@@ -592,6 +632,7 @@ impl TabViewer for State {
             Tab::Git(g) => (icon::GIT_BRANCH, "Git".to_string(), false, g.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
             Tab::Console(c) => (icon::TERMINAL_WINDOW, "SQLcl".to_string(), false, self.conn_name(&c.conn)),
             Tab::Debug(d) => (icon::BUG, format!("Debug {}", d.obj.name), false, self.conn_name(&d.conn)),
+            Tab::Pdf(v) => (icon::FILE_PDF, v.name(), false, String::new()),
         };
         let style = self.ctx.global_style();
         let p = theme::pal(style.visuals.dark_mode);
@@ -662,16 +703,22 @@ impl TabViewer for State {
             _ => return OnCloseResponse::Close,
         };
         let own_tx = matches!(tab, Tab::Sheet(w) if w.conn.as_deref().is_some_and(|c| c.contains('#') && self.conns.get(c).is_some_and(|l| l.tx_pending)));
-        let text = match (unsaved, own_tx) {
-            (false, false) => return OnCloseResponse::Close,
-            (true, false) => "has unsaved changes. They are lost when you close it.",
-            (false, true) => "has its own session with uncommitted changes. Closing it rolls them back.",
-            (true, true) => "has unsaved changes, and uncommitted ones in its own session. Closing it loses both.",
+        let running = tab.running_on().is_some();
+        let effects = [
+            (running, "stops the statement that is still running"),
+            (unsaved, "loses the changes that are not saved"),
+            (own_tx, "rolls back the uncommitted changes in its own session"),
+        ];
+        let effects: Vec<&str> = effects.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect();
+        let button = match (unsaved, running) {
+            _ if effects.is_empty() => return OnCloseResponse::Close,
+            (true, _) => "Close without saving",
+            (_, true) => "Stop and close",
+            _ => "Roll back and close",
         };
-        let button = if unsaved { "Close without saving" } else { "Roll back and close" };
         self.confirm = Some(Confirm {
             title: title.into(),
-            text: format!("\"{name}\" {text}"),
+            text: format!("Closing \"{name}\" {}.", effects.join(", and ")),
             code: String::new(),
             buttons: vec![(button.into(), Action::CloseTab(tab.id()), true)],
         });
@@ -683,6 +730,54 @@ impl TabViewer for State {
     }
 }
 
+fn only_pdfs(tabs: &[Tab]) -> bool {
+    tabs.iter().all(|t| matches!(t, Tab::Pdf(_)))
+}
+
+fn sheet_of(dock: &mut DockState<Tab>, id: u64) -> Option<&mut Worksheet> {
+    dock.iter_all_tabs_mut().find_map(|(_, t)| match t {
+        Tab::Sheet(w) if w.id == id => Some(w.as_mut()),
+        _ => None,
+    })
+}
+
+/// The part of the window with the code: the focused one if it has any, else the first.
+fn code_leaf(dock: &DockState<Tab>) -> Option<NodePath> {
+    let has_code = |p: &NodePath| dock.leaf(*p).is_ok_and(|l| !only_pdfs(&l.tabs));
+    dock.focused_leaf().filter(has_code).or_else(|| dock.iter_leaves().map(|(p, _)| p).find(has_code))
+}
+
+/// Beside the code the keyboard stays with the code; as a full page the PDF takes it.
+fn place_pdf(dock: &mut DockState<Tab>, tab: Tab, beside: bool) {
+    let id = tab.id();
+    let code = code_leaf(dock);
+    if beside && let Some(code) = code {
+        let pdfs = dock.iter_leaves().find(|(_, l)| only_pdfs(&l.tabs)).map(|(p, _)| p);
+        match pdfs {
+            Some(p) => {
+                dock.set_focused_node_and_surface(p);
+                dock.push_to_focused_leaf(tab);
+                dock.set_focused_node_and_surface(code);
+            }
+            None => {
+                let [old, _] = dock.split(code, Split::Right, 0.5, Node::leaf(tab));
+                dock.set_focused_node_and_surface(NodePath { surface: code.surface, node: old });
+            }
+        }
+        return;
+    }
+    if let Some(code) = code {
+        dock.set_focused_node_and_surface(code);
+    }
+    dock.push_to_focused_leaf(tab);
+    if let Some(path) = dock.find_tab_from(|t| t.id() == id) {
+        let _ = dock.set_active_tab(path);
+        dock.set_focused_node_and_surface(path.node_path());
+    }
+}
+
+type Relaunch = Box<dyn FnOnce()>;
+
 pub struct App {
     dock: DockState<Tab>,
     s: State,
@@ -690,6 +785,9 @@ pub struct App {
     /// Commits or rollbacks that must finish before the window closes.
     quitting: Option<Vec<TxEnd>>,
     allow_close: bool,
+    /// Starts Hematite again: asked for with the close request on its way, and settled for this one.
+    restart_asked: Option<Relaunch>,
+    relaunch: Option<Relaunch>,
     /// Window buttons left and right of the title bar.
     win_buttons: (Vec<theme::WinButton>, Vec<theme::WinButton>),
 }
@@ -697,7 +795,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         let ctx = cc.egui_ctx.clone();
-        let store = Store::load();
+        let mut store = Store::load();
+        store.clean_passwords();
         theme::install_fonts(&ctx, &store.settings);
         theme::apply(&ctx, &store.settings);
         let mut tabs: Vec<Tab> = store::load_sheets()
@@ -755,7 +854,18 @@ impl App {
             tree_filter: String::new(),
         };
         let win_buttons = theme::window_buttons();
-        App { dock: DockState::new(tabs), s, last_save: Instant::now(), quitting: None, allow_close: false, win_buttons }
+        let first = tabs[0].id();
+        let mut dock = DockState::new(tabs);
+        // a file that is gone is left out
+        for saved in store::load_pdfs().into_iter().filter(|p| p.path.is_file()) {
+            let v = crate::pdf::PdfView::new(saved.path, saved.page, &s.ctx);
+            place_pdf(&mut dock, Tab::Pdf(Box::new(v)), saved.beside);
+        }
+        if let Some(path) = dock.find_tab_from(|t| t.id() == first) {
+            let _ = dock.set_active_tab(path);
+            dock.set_focused_node_and_surface(path.node_path());
+        }
+        App { dock, s, last_save: Instant::now(), quitting: None, allow_close: false, restart_asked: None, relaunch: None, win_buttons }
     }
 
     fn save_sheets(&mut self) {
@@ -774,6 +884,15 @@ impl App {
             })
             .collect();
         store::save_sheets(&sheets);
+        let pdfs: Vec<store::SavedPdf> = self
+            .dock
+            .iter_all_tabs()
+            .filter_map(|(_, t)| match t {
+                Tab::Pdf(v) => Some(store::SavedPdf { path: v.path.clone(), page: v.page(), beside: v.beside }),
+                _ => None,
+            })
+            .collect();
+        store::save_pdfs(&pdfs);
     }
 
     fn focus_tab(&mut self, id: u64) {
@@ -789,12 +908,40 @@ impl App {
         self.focus_tab(id);
     }
 
-    fn active_sheet(&mut self) -> Option<&mut Worksheet> {
-        let active = self.s.active?;
-        self.dock.iter_all_tabs_mut().find_map(|(_, t)| match t {
-            Tab::Sheet(w) if w.id == active => Some(w.as_mut()),
+    fn open_pdf(&mut self, path: PathBuf) {
+        let open = self.dock.iter_all_tabs().find_map(|(_, t)| match t {
+            Tab::Pdf(v) if v.path == path => Some(v.id),
             _ => None,
-        })
+        });
+        match open {
+            Some(id) => self.focus_tab(id),
+            None => {
+                let v = crate::pdf::PdfView::new(path, 0, &self.s.ctx);
+                place_pdf(&mut self.dock, Tab::Pdf(Box::new(v)), true);
+            }
+        }
+    }
+
+    fn move_pdf(&mut self, id: u64, beside: bool) {
+        if beside && code_leaf(&self.dock).is_none() {
+            self.s.toast("Open a worksheet first, then put the PDF beside it.", ToastKind::Info);
+            return;
+        }
+        let Some(path) = self.dock.find_tab_from(|t| t.id() == id) else { return };
+        let mut ids = vec![id];
+        if !beside && let Ok(leaf) = self.dock.leaf(path.node_path()) {
+            // one PDF left behind would keep the window split
+            ids.splice(0..0, leaf.tabs.iter().map(Tab::id).filter(|i| *i != id));
+        }
+        for id in ids {
+            if let Some(tab) = self.dock.find_tab_from(|t| t.id() == id).and_then(|p| self.dock.remove_tab(p)) {
+                place_pdf(&mut self.dock, tab, beside);
+            }
+        }
+    }
+
+    fn active_sheet(&mut self) -> Option<&mut Worksheet> {
+        sheet_of(&mut self.dock, self.s.active?)
     }
 
     /// Give the keyboard back to the editor after a dialog.
@@ -831,7 +978,10 @@ impl App {
                     self.push_tab(Tab::Sheet(Box::new(w)));
                 }
                 Action::Quit { commit } => {
-                    let ids: Vec<String> = self.s.conns.iter().filter(|(_, l)| l.tx_pending).map(|(id, _)| id.clone()).collect();
+                    // a session that is still busy is not waited for: it rolls back when it closes
+                    let busy: Vec<&str> = self.dock.iter_all_tabs().filter_map(|(_, t)| t.running_on()).collect();
+                    let ids: Vec<String> =
+                        self.s.conns.iter().filter(|(id, l)| l.tx_pending && !busy.contains(&id.as_str())).map(|(id, _)| id.clone()).collect();
                     self.quitting = Some(ids.iter().filter_map(|id| self.s.end_tx(id, commit)).collect());
                 }
                 Action::EnsureSheet(conn) => {
@@ -892,9 +1042,24 @@ impl App {
                     }
                 }
                 Action::ClearHistory => self.s.store.clear_history(),
+                Action::FocusTab(id) => self.focus_tab(id),
                 Action::CloseTab(id) => {
                     if let Some(path) = self.dock.find_tab_from(|t| t.id() == id) {
-                        self.dock.remove_tab(path);
+                        match self.dock.remove_tab(path) {
+                            Some(Tab::Sheet(mut w)) => w.stop(&mut self.s),
+                            Some(Tab::Notebook(mut n)) => n.stop(&mut self.s),
+                            _ => {}
+                        }
+                    }
+                }
+                Action::SetConn { sheet, conn } => {
+                    if let Some(w) = sheet_of(&mut self.dock, sheet) {
+                        w.set_conn(conn, &mut self.s);
+                    }
+                }
+                Action::OverwriteFile(id) => {
+                    if let Some(w) = sheet_of(&mut self.dock, id) {
+                        w.overwrite(&mut self.s);
                     }
                 }
                 Action::InsertText(text) => match self.active_sheet() {
@@ -931,7 +1096,7 @@ impl App {
                                 Dialect::Postgres => "bigint",
                                 Dialect::MySql => "BIGINT",
                             };
-                            let id = ColDef { name: if d == Dialect::Oracle { "ID".into() } else { "id".into() }, ty: id_ty.into(), nullable: false, default: String::new(), pk: true };
+                            let id = ColDef { name: if d == Dialect::Oracle { "ID".into() } else { "id".into() }, ty: id_ty.into(), nullable: false, pk: true, ..Default::default() };
                             Form::Table { name: String::new(), cols: vec![id], comment: String::new() }
                         }
                     };
@@ -993,9 +1158,10 @@ impl App {
                     let d = self.s.store.conn(&conn).map(|c| c.dialect()).unwrap_or(Dialect::Oracle);
                     self.s.import = Some(crate::import::ImportDlg::new(conn, d, schema, table));
                 }
+                Action::PlacePdf { id, beside } => self.move_pdf(id, beside),
                 Action::OpenFile => {
                     self.s.file_task = Some(Task::spawn(&self.s.ctx, || {
-                        Ok(rfd::FileDialog::new().add_filter("SQL and notebooks", &["sql", "pks", "pkb", "pls", "txt", "sqlnb"]).pick_file())
+                        Ok(rfd::FileDialog::new().add_filter("SQL, notebooks and PDF", &["sql", "pks", "pkb", "pls", "txt", "sqlnb", "pdf"]).pick_file())
                     }));
                 }
             }
@@ -1004,10 +1170,12 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        if pressed(Modifiers::COMMAND, Key::N) {
+        // tabs do not open or close behind a dialog
+        let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+        if !modal && pressed(Modifiers::COMMAND, Key::N) {
             self.new_worksheet();
         }
-        if pressed(Modifiers::COMMAND, Key::O) {
+        if !modal && self.s.file_task.is_none() && pressed(Modifiers::COMMAND, Key::O) {
             self.s.actions.push(Action::OpenFile);
         }
         if pressed(Modifiers::NONE, Key::F8) {
@@ -1030,7 +1198,8 @@ impl App {
             self.s.store.settings.sidebar = !self.s.store.settings.sidebar;
             self.s.store.save_settings();
         }
-        if pressed(Modifiers::COMMAND, Key::W)
+        if !modal
+            && pressed(Modifiers::COMMAND, Key::W)
             && let Some(id) = self.s.active
             && let Some(path) = self.dock.find_tab_from(|t| t.id() == id)
         {
@@ -1101,7 +1270,7 @@ impl App {
         if ui.button("New notebook").clicked() {
             self.s.actions.push(Action::NewNotebook);
         }
-        if theme::menu_item(ui, "Open SQL file…", "Ctrl+O").clicked() {
+        if theme::menu_item(ui, "Open file…", "Ctrl+O").clicked() {
             self.s.actions.push(Action::OpenFile);
         }
         ui.separator();
@@ -1345,6 +1514,7 @@ impl App {
             Tab::Git(g) => (None, g.dir.display().to_string()),
             Tab::Console(c) => (Some(c.conn.clone()), "SQLcl console".to_string()),
             Tab::Debug(d) => (Some(d.conn.clone()), format!("Debugging {}.{}", d.obj.schema, d.obj.name)),
+            Tab::Pdf(v) => (None, v.path.display().to_string()),
         }) else {
             return;
         };
@@ -1436,8 +1606,14 @@ impl App {
                     }
                     return;
                 }
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                    self.open_pdf(path);
+                    return;
+                }
                 match std::fs::read_to_string(&path) {
                     Ok(text) => {
+                        // the mark some Windows editors put first is no SQL
+                        let text = text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text);
                         let conn = self.active_sheet().and_then(|w| w.conn.clone());
                         self.s.actions.push(Action::NewSheet { conn, text, path: Some(path) });
                     }
@@ -1687,10 +1863,23 @@ impl App {
             let mut p = d.cfg.params.clone();
             p.dialect = Some(d.cfg.dialect());
             p.password = d.password.clone();
+            if p.password.is_empty() && !p.external_auth {
+                // blank keeps the known password
+                p.password = self.s.conns.get(&d.cfg.id).map(|l| l.password.clone()).unwrap_or_default();
+                if p.password.is_empty() && d.cfg.save_password {
+                    p.password = store::password_get(&d.cfg.id).unwrap_or_default();
+                }
+            }
             d.result = None;
             d.test = Some(Session::connect(p, ctx.clone()));
         }
         if save {
+            if let Some((url, password)) = store::split_password(&d.cfg.params.connect_string) {
+                d.cfg.params.connect_string = url;
+                if d.password.is_empty() {
+                    d.password = password;
+                }
+            }
             if d.cfg.name.trim().is_empty() {
                 d.cfg.name = d.cfg.summary();
             }
@@ -1714,7 +1903,11 @@ impl App {
             } else if !cfg.save_password {
                 store::password_clear(&cfg.id);
             }
-            self.s.live(&cfg.id).password = password;
+            if !password.is_empty() {
+                let live = self.s.live(&cfg.id);
+                live.password = password;
+                live.password_rejected = false;
+            }
             // an open session keeps what the worksheet's toolbar set, unless it was changed here
             if autocommit {
                 self.s.set_autocommit(&cfg.id, cfg.autocommit);
@@ -1768,7 +1961,9 @@ impl App {
             let live = self.s.live(&pp.id);
             live.password = pp.password;
             live.password_asked = true;
+            live.password_rejected = false;
             self.s.connect(&pp.id);
+            self.focus_editor();
         } else if cancel || ctx.input(|i| i.key_pressed(Key::Escape)) {
             if let Some(pp) = self.s.password_prompt.take() {
                 self.s.live(&pp.id).then.clear();
@@ -2062,7 +2257,7 @@ impl App {
                 open = false;
             }
             // one action per row; "A / B" means either key does it
-            let groups: [(&str, &[(&str, &str)]); 5] = [
+            let groups: [(&str, &[(&str, &str)]); 6] = [
                 (
                     "Run",
                     &[
@@ -2109,6 +2304,7 @@ impl App {
                     ],
                 ),
                 ("Result grid", &[("Ctrl+C", "Copy selected cells"), ("Enter / F2", "Edit cell or view value"), ("Esc", "Stop editing")]),
+                ("PDF", &[("Ctrl+F", "Find"), ("Page Up / Page Down", "Previous or next page"), ("Home / End", "First or last page")]),
                 ("Debugger", &[("F5", "Continue"), ("F10", "Step over"), ("F11", "Step into"), ("Shift+F11", "Step out")]),
             ];
             fn show(ui: &mut egui::Ui, groups: &[(&str, &[(&str, &str)])]) {
@@ -2304,8 +2500,8 @@ impl App {
             self.s.ic_setup = None;
         }
         if restart {
-            self.save_sheets();
-            crate::restart();
+            self.s.ic_setup = None;
+            self.restart(ctx, Box::new(crate::restart));
         }
     }
 
@@ -2350,6 +2546,16 @@ impl App {
             self.empty_state(ui);
             return;
         }
+        // also right after a tab was dragged elsewhere
+        let code = code_leaf(&self.dock).is_some();
+        for (_, leaf) in self.dock.iter_leaves_mut() {
+            let beside = code && only_pdfs(&leaf.tabs);
+            for t in &mut leaf.tabs {
+                if let Tab::Pdf(v) = t {
+                    v.beside = beside;
+                }
+            }
+        }
         let style = theme::dock_style(ui);
         DockArea::new(&mut self.dock)
             .style(style)
@@ -2366,6 +2572,12 @@ impl App {
             leaf.scroll -= out;
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Quit like any other time, questions included, then start again with `relaunch`.
+    fn restart(&mut self, ctx: &egui::Context, relaunch: Relaunch) {
+        self.restart_asked = Some(relaunch);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// Ask before quitting with uncommitted changes; quit once they are ended.
@@ -2390,6 +2602,8 @@ impl App {
         if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
             return;
         }
+        // one that was called off does not come back with a later quit
+        self.relaunch = self.restart_asked.take();
         let pending: Vec<String> =
             self.s.conns.iter().filter(|(_, l)| l.tx_pending && l.main.is_some()).map(|(id, _)| self.s.conn_name(id)).collect();
         // worksheets come back with their text, these do not
@@ -2403,18 +2617,35 @@ impl App {
                 _ => None,
             })
             .collect();
-        if pending.is_empty() && unsaved.is_empty() {
+        let mut running: Vec<String> = self
+            .dock
+            .iter_all_tabs()
+            .filter(|(_, t)| t.running_on().is_some())
+            .map(|(_, t)| match t {
+                Tab::Sheet(w) => w.title.clone(),
+                Tab::Notebook(n) => n.title(),
+                _ => String::new(),
+            })
+            .collect();
+        running.extend(self.s.import.as_ref().filter(|d| d.busy()).map(|_| "Import".into()));
+        running.extend(self.s.copy.as_ref().filter(|d| d.busy()).map(|_| "Copy table".into()));
+        if pending.is_empty() && unsaved.is_empty() && running.is_empty() {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         let mut text = Vec::new();
+        if !running.is_empty() {
+            text.push(format!("Still running, and quitting does not wait for it: {}. Changes that are not committed by then are lost.", running.join(", ")));
+        }
         if !pending.is_empty() {
             text.push(format!("These connections have changes that are not committed: {}.", pending.join(", ")));
         }
         if !unsaved.is_empty() {
             text.push(format!("These tabs have changes that are not saved, and quitting loses them: {}.", unsaved.join(", ")));
         }
-        let (title, buttons) = if pending.is_empty() {
+        let (title, buttons) = if !running.is_empty() {
+            ("Quit while SQL is running?", vec![("Quit anyway".into(), Action::Quit { commit: false }, true)])
+        } else if pending.is_empty() {
             ("Quit with unsaved changes?", vec![("Quit without saving".into(), Action::Quit { commit: false }, true)])
         } else {
             let commit = ("Commit and quit".into(), Action::Quit { commit: true }, false);
@@ -2429,6 +2660,10 @@ impl App {
             let text = format!("Hematite {} is available. Install it from Settings → Updates.", rel.version);
             crate::update::notify("Hematite update", &text);
             self.s.toast(text, ToastKind::Info);
+        }
+        if std::mem::take(&mut self.s.updater.installed) {
+            let relaunch = self.s.updater.relaunch();
+            self.restart(ctx, relaunch);
         }
     }
 
@@ -2517,6 +2752,9 @@ impl eframe::App for App {
         crate::ghost::stop();
 
         self.save_sheets();
+        if let Some(relaunch) = self.relaunch.take() {
+            relaunch();
+        }
     }
 }
 
@@ -2529,3 +2767,40 @@ static NOTICES: std::sync::LazyLock<(Vec<&'static str>, Vec<&'static str>)> = st
 
 /// The first line of the generated crate part (scripts/notices.sh writes it).
 const CRATES_HEADING: &str = "Rust crates compiled into Hematite";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_beside_the_code_and_full_page() {
+        let ctx = egui::Context::default();
+        let pdf = |name: &str| Tab::Pdf(Box::new(crate::pdf::PdfView::new(name.into(), 0, &ctx)));
+        let sheet = Tab::Sheet(Box::new(Worksheet::new(None, String::new(), None)));
+        let sheet_id = sheet.id();
+        let mut dock = DockState::new(vec![sheet]);
+        let (a, b) = (pdf("a.pdf"), pdf("b.pdf"));
+        let a_id = a.id();
+        let focused = |dock: &mut DockState<Tab>| dock.find_active_focused().map(|(_, t)| t.id());
+
+        place_pdf(&mut dock, a, true);
+        assert_eq!(dock.iter_leaves().count(), 2);
+        assert_eq!(focused(&mut dock), Some(sheet_id), "the keyboard stays with the code");
+        // the second one joins the first
+        place_pdf(&mut dock, b, true);
+        assert_eq!(dock.iter_leaves().count(), 2);
+        assert_eq!(focused(&mut dock), Some(sheet_id));
+
+        let path = dock.find_tab_from(|t| t.id() == a_id).unwrap();
+        let a = dock.remove_tab(path).unwrap();
+        place_pdf(&mut dock, a, false);
+        assert_eq!(focused(&mut dock), Some(a_id));
+        let leaf = dock.leaf(code_leaf(&dock).unwrap()).unwrap();
+        assert!(leaf.tabs.iter().any(|t| t.id() == a_id), "a tab with the code");
+
+        // with no tab open it has the window to itself
+        let mut empty = DockState::new(Vec::new());
+        place_pdf(&mut empty, pdf("c.pdf"), true);
+        assert_eq!(empty.iter_all_tabs().count(), 1);
+    }
+}

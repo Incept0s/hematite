@@ -439,7 +439,9 @@ impl Db for My {
         // MySQL 8.0.18+ prints a timed tree; MariaDB has ANALYZE with a table
         match self.query(&format!("EXPLAIN ANALYZE {sql}"), &[]) {
             Ok(t) => Ok(lines("Autotrace", t.text(0, 0))),
-            Err(_) => self.query(&format!("ANALYZE {sql}"), &[]),
+            // only MariaDB, which stops at the word, gets the second try; its error is the one to show then
+            Err(e) if e.msg.contains("near 'ANALYZE") => self.query(&format!("ANALYZE {sql}"), &[]),
+            Err(e) => Err(e),
         }
     }
 
@@ -479,7 +481,8 @@ impl Db for My {
             InfoTab::Columns => self.query(
                 "SELECT COLUMN_NAME AS `Column`, COLUMN_TYPE AS `Type`, IF(IS_NULLABLE = 'YES', 'Y', 'N') AS `Nullable`, \
                  COLUMN_DEFAULT AS `Default`, IF(COLUMN_KEY = 'PRI', 'PK', NULLIF(COLUMN_KEY, '')) AS `Key`, \
-                 ORDINAL_POSITION AS `#`, NULLIF(COLUMN_COMMENT, '') AS `Comment`, NULLIF(EXTRA, '') AS `Extra` \
+                 ORDINAL_POSITION AS `#`, NULLIF(COLUMN_COMMENT, '') AS `Comment`, NULLIF(EXTRA, '') AS `Extra`, \
+                 NULLIF(GENERATION_EXPRESSION, '') AS `Expression`, COLLATION_NAME AS `Collation` \
                  FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
                 &[s, n],
             ),
@@ -563,7 +566,7 @@ impl Db for My {
             ObjKind::Index => {
                 let (idx, table) = obj.name.split_once(" ON ").unwrap_or((&obj.name, ""));
                 let t = self.query(
-                    "SELECT MAX(NON_UNIQUE), GROUP_CONCAT(CONCAT('`', COLUMN_NAME, '`') ORDER BY SEQ_IN_INDEX SEPARATOR ', ') \
+                    "SELECT MAX(NON_UNIQUE), GROUP_CONCAT(CONCAT('`', COLUMN_NAME, '`', IFNULL(CONCAT('(', SUB_PART, ')'), '')) ORDER BY SEQ_IN_INDEX SEPARATOR ', ') \
                      FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND INDEX_NAME = ? AND TABLE_NAME = ?",
                     &[&obj.schema, idx, table],
                 )?;

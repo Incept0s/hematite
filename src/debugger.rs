@@ -10,6 +10,7 @@ use crate::theme;
 use egui::{RichText, Sense};
 use egui_phosphor::bold as icon;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// Where execution stopped.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,6 +106,13 @@ pub fn set_breakpoint(db: &mut dyn Db, owner: &str, name: &str, ns: i32, line: u
         r => Err(DbError::new(format!("No breakpoint at line {line} (DBMS_DEBUG status {}): it needs a statement on that line.", r.unwrap_or("?")))),
     }
 }
+
+pub fn delete_breakpoint(db: &mut dyn Db, number: i64) -> R<()> {
+    db.exec(&format!("DECLARE r BINARY_INTEGER;\nBEGIN\n  r := DBMS_DEBUG.DELETE_BREAKPOINT({number});\nEND;"), &[], 1).map(|_| ())
+}
+
+/// (owner, name, namespace) of a unit.
+type Unit = (String, String, i32);
 
 /// How to continue.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -210,10 +218,12 @@ pub struct DebugView {
     pub conn: String,
     pub obj: ObjRef,
     call: String,
-    /// Unit shown: (owner, name, namespace) and its lines.
-    unit: (String, String, i32),
+    /// Unit shown and its lines.
+    unit: Unit,
     lines: Vec<String>,
-    breakpoints: BTreeSet<usize>,
+    breakpoints: BTreeSet<(Unit, usize)>,
+    /// Numbers the server gave the breakpoints of this run.
+    numbers: Arc<Mutex<HashMap<(Unit, usize), i64>>>,
     watches: Vec<String>,
     new_watch: String,
     stop: Option<Stop>,
@@ -243,6 +253,7 @@ impl DebugView {
             obj,
             lines: Vec::new(),
             breakpoints: BTreeSet::new(),
+            numbers: Default::default(),
             watches: Vec::new(),
             new_watch: String::new(),
             stop: None,
@@ -334,15 +345,17 @@ impl DebugView {
                         Ok(())
                     }));
                     self.run = Some(target.run(&ctx, |db| db.take_output()));
-                    let bps: Vec<usize> = self.breakpoints.iter().copied().collect();
-                    let (o, n, ns) = self.unit.clone();
+                    let bps = self.breakpoints.clone();
+                    self.numbers = Default::default();
+                    let numbers = self.numbers.clone();
                     let watches = self.watches.clone();
                     // the control session: attach, breakpoints, run to the first one
                     self.step = Some(control.run(&ctx, move |db| {
                         let id = rx.recv().map_err(|_| DbError::new("The target session ended."))??;
                         attach(db, &id)?;
-                        for line in bps {
-                            set_breakpoint(db, &o, &n, ns, line)?;
+                        for (unit, line) in bps {
+                            let number = set_breakpoint(db, &unit.0, &unit.1, unit.2, line)?;
+                            numbers.lock().unwrap().insert((unit, line), number);
                         }
                         go(db, Go::Run, &watches)
                     }));
@@ -485,6 +498,7 @@ impl DebugView {
             // rows as wide as the longest line, so long lines scroll instead of being cut off
             let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
             let longest = self.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+            let breaks: BTreeSet<usize> = self.breakpoints.iter().filter(|b| b.0 == self.unit).map(|b| b.1).collect();
             scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = ui.available_width().max(60.0 + longest * char_w + 16.0);
@@ -500,7 +514,7 @@ impl DebugView {
                         }
                     }
                     let gutter = egui::Rect::from_min_size(rect.min, egui::vec2(52.0, row_h));
-                    if self.breakpoints.contains(&line) {
+                    if breaks.contains(&line) {
                         ui.painter().circle_filled(gutter.left_center() + egui::vec2(10.0, 0.0), 5.0, p.err);
                     }
                     ui.painter().text(gutter.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, line.to_string(), font.clone(), p.muted);
@@ -561,14 +575,24 @@ impl DebugView {
             }
         }));
         if let Some(line) = toggle {
-            if !self.breakpoints.remove(&line) {
-                self.breakpoints.insert(line);
-                // while paused, the new breakpoint goes in at once
-                if paused && let Some(c) = &self.control {
-                    let (o, n, ns) = self.unit.clone();
-                    let t = c.run(&st.ctx, move |db| set_breakpoint(db, &o, &n, ns, line).map(|_| ()));
-                    drop(t);
-                }
+            let at = (self.unit.clone(), line);
+            let removed = self.breakpoints.remove(&at);
+            if !removed {
+                self.breakpoints.insert(at.clone());
+            }
+            // while paused, the change goes in at once
+            if paused && let Some(c) = &self.control {
+                let numbers = self.numbers.clone();
+                let t = c.run(&st.ctx, move |db| {
+                    if removed {
+                        let number = numbers.lock().unwrap().remove(&at);
+                        return number.map_or(Ok(()), |n| delete_breakpoint(db, n));
+                    }
+                    let number = set_breakpoint(db, &at.0.0, &at.0.1, at.0.2, line)?;
+                    numbers.lock().unwrap().insert(at, number);
+                    Ok(())
+                });
+                drop(t);
             }
         }
     }

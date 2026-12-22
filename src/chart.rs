@@ -59,18 +59,41 @@ fn series(t: &Table) -> (Vec<String>, Vec<(String, Vec<f64>)>) {
     (labels, series)
 }
 
-pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind) {
+/// `off` holds the names of the numeric columns switched off: an id or a key is
+/// numeric too, but charting it tells nothing.
+pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind, off: &mut Vec<String>) {
     let (labels, series) = series(t);
     if series.is_empty() {
         ui.add_space(16.0);
         ui.vertical_centered(|ui| ui.label(RichText::new("Nothing to chart: the result needs a numeric column after the label column.").weak()));
         return;
     }
+    // shortcut: columns are known by name, so two columns of the same name switch together
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Columns").weak());
+        for (name, _) in &series {
+            let mut on = !off.contains(name);
+            if crate::theme::check(ui, &mut on, name).on_hover_text("Show this column in the chart").changed() {
+                if on {
+                    off.retain(|n| n != name);
+                } else {
+                    off.push(name.clone());
+                }
+            }
+        }
+    });
+    // the colour stays with its column when others are switched off
+    let shown: Vec<usize> = (0..series.len()).filter(|&i| !off.contains(&series[i].0)).collect();
+    if shown.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| ui.label(RichText::new("Every column is switched off. Tick one above to see the chart.").weak()));
+        return;
+    }
     let label_of = move |x: f64| labels.get(x.round() as usize).cloned().unwrap_or_default();
     match kind {
-        ChartKind::Pie => pie(ui, t, &series[0].1),
+        ChartKind::Pie => pie(ui, t, &series[shown[0]].1),
         ChartKind::Bar | ChartKind::Line => {
-            let n = series.len() as f64;
+            let n = shown.len() as f64;
             // horizontal guides only: vertical lines through every label are noise
             Plot::new(id)
                 .show_grid([false, true])
@@ -79,14 +102,15 @@ pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind) {
                 .legend(Legend::default())
                 .x_axis_formatter(move |m, _| if m.value.fract() == 0.0 { label_of(m.value) } else { String::new() })
                 .show(ui, |plot| {
-                    for (i, (name, vals)) in series.iter().enumerate() {
+                    for (j, &i) in shown.iter().enumerate() {
+                        let (name, vals) = &series[i];
                         let color = PALETTE[i % PALETTE.len()];
                         if kind == ChartKind::Bar {
                             let w = 0.8 / n;
                             let bars = vals
                                 .iter()
                                 .enumerate()
-                                .map(|(x, v)| Bar::new(x as f64 - 0.4 + w * (i as f64 + 0.5), *v).width(w * 0.9).fill(color).stroke(egui::Stroke::NONE))
+                                .map(|(x, v)| Bar::new(x as f64 - 0.4 + w * (j as f64 + 0.5), *v).width(w * 0.9).fill(color).stroke(egui::Stroke::NONE))
                                 .collect();
                             plot.bar_chart(BarChart::new(name.clone(), bars).color(color));
                         } else {
@@ -99,7 +123,7 @@ pub fn show(ui: &mut egui::Ui, id: &str, t: &Table, kind: ChartKind) {
     }
 }
 
-/// Pie of the first numeric column: the seven largest slices and "Other".
+/// Pie of the first numeric column switched on: the seven largest slices and "Other".
 fn pie(ui: &mut egui::Ui, t: &Table, vals: &[f64]) {
     let mut items: Vec<(String, f64)> = (0..vals.len()).map(|r| (t.text(r, 0).to_string(), vals[r].max(0.0))).filter(|(_, v)| *v > 0.0).collect();
     items.sort_by(|a, b| b.1.total_cmp(&a.1));

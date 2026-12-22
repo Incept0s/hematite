@@ -161,6 +161,28 @@ fn postgres_roundtrip() {
 
 #[test]
 #[ignore]
+fn postgres_table_ddl_runs_again() {
+    let mut db = pg();
+    let _ = db.exec("drop table if exists hematite_ident", &[], 10);
+    db.exec(
+        "create table hematite_ident (id int generated always as identity primary key, n int default 3, \
+         twice int generated always as (n * 2) stored)",
+        &[],
+        10,
+    )
+    .unwrap();
+    let obj = ObjRef { kind: ObjKind::Table, schema: "public".into(), name: "hematite_ident".into() };
+    let ddl = db.ddl(&obj).unwrap();
+    assert!(ddl.contains("GENERATED ALWAYS AS IDENTITY") && ddl.contains("STORED") && ddl.contains("DEFAULT 3"), "{ddl}");
+    db.exec("drop table hematite_ident", &[], 10).unwrap();
+    for s in crate::sql::split(&ddl, Dialect::Postgres) {
+        db.exec(s.text(&ddl), &[], 10).unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+    }
+    db.exec("drop table hematite_ident", &[], 10).unwrap();
+}
+
+#[test]
+#[ignore]
 fn postgres_failed_statement() {
     let mut db = pg();
     let _ = db.exec("drop table if exists hematite_f", &[], 10);
@@ -295,6 +317,13 @@ fn mysql_roundtrip() {
     for tab in [InfoTab::Columns, InfoTab::Constraints, InfoTab::Indexes, InfoTab::Triggers, InfoTab::Grants, InfoTab::Details] {
         db.info(&obj, tab).unwrap_or_else(|e| panic!("{tab:?}: {e}"));
     }
+    // a prefix index keeps its length; a failing autotrace tells the statement's own error
+    let _ = db.exec("drop index hematite_ix on hematite_t", &[], 10);
+    db.exec("create index hematite_ix on hematite_t (name(5))", &[], 10).unwrap();
+    let ix = ObjRef { kind: ObjKind::Index, schema: "demo".into(), name: "hematite_ix ON hematite_t".into() };
+    assert!(db.ddl(&ix).unwrap().contains("(`name`(5))"), "{}", db.ddl(&ix).unwrap());
+    let e = db.autotrace("select nam from hematite_t", &[]).err().unwrap();
+    assert!(e.msg.contains("Unknown column"), "{}", e.msg);
     let idx = ObjRef { kind: ObjKind::Index, schema: "demo".into(), name: "PRIMARY ON hematite_t".into() };
     assert_eq!(db.ddl(&idx).unwrap(), "ALTER TABLE demo.hematite_t ADD PRIMARY KEY (`id`);");
     assert!(db.objects("demo", ObjKind::Table).unwrap().iter().any(|(n, _)| n == "hematite_t"));

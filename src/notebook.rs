@@ -88,7 +88,8 @@ pub struct Notebook {
     next: usize,
     /// Cell text as last saved, to know if it changed.
     saved: String,
-    save: Option<Task<Option<PathBuf>>>,
+    /// The file on its way to disk, and the cell text it holds.
+    save: Option<(String, Task<Option<PathBuf>>)>,
     run_all: Option<usize>,
     /// The cell to run once the connection is there.
     waiting: Option<usize>,
@@ -184,6 +185,24 @@ impl Notebook {
         self.text_key() != self.saved
     }
 
+    /// The connection a cell is running on.
+    pub fn running_on(&self) -> Option<&str> {
+        self.cells.iter().find_map(|c| c.task.as_ref()).map(|(conn, _)| conn.as_str())
+    }
+
+    /// The notebook closes: as [`crate::worksheet::Worksheet::stop`].
+    pub fn stop(&mut self, st: &mut State) {
+        for c in &mut self.cells {
+            let Some((conn, _)) = c.task.take() else { continue };
+            if let Some(s) = st.main(&conn) {
+                s.cancel();
+            }
+            for stmt in sql::split(&c.editor.text, st.dialect(&conn)) {
+                st.ran(&conn, stmt.text(&c.editor.text), None);
+            }
+        }
+    }
+
     fn file_json(&self, st: &State) -> String {
         let file = NbFile {
             connection: self.conn.as_deref().and_then(|c| st.store.conn(c)).map(|c| c.name.clone()),
@@ -219,6 +238,9 @@ impl Notebook {
                 for (sql, rows) in ran {
                     st.ran(&conn, &sql, rows);
                 }
+                if matches!(out, Output::Error(_)) {
+                    self.run_all = None; // the cells below may build on this one
+                }
                 c.set_output(Some(out));
             }
         }
@@ -246,12 +268,15 @@ impl Notebook {
                 None => self.run_all = None,
             }
         }
-        if let Some(r) = self.save.as_mut().and_then(|t| t.poll()) {
+        if let Some((text, t)) = self.save.as_mut()
+            && let Some(r) = t.poll()
+        {
+            let text = std::mem::take(text);
             self.save = None;
             match r {
                 Ok(Some(p)) => {
                     self.path = Some(p);
-                    self.saved = self.text_key();
+                    self.saved = text;
                 }
                 Ok(None) => {}
                 Err(e) => st.toast(e.msg, ToastKind::Error),
@@ -272,16 +297,19 @@ impl Notebook {
                 if ui.add_enabled(!busy, egui::Button::new(RichText::new(format!("{}  Run all", icon::FAST_FORWARD)).color(p.on_accent)).fill(p.accent)).clicked() {
                     self.run_all = Some(0);
                 }
-                if ui.button(format!("{}  Save", icon::FLOPPY_DISK)).clicked() || (st.active == Some(self.id) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))) {
+                let save = ui.add_enabled(self.save.is_none(), egui::Button::new(format!("{}  Save", icon::FLOPPY_DISK))).clicked();
+                let key = st.active == Some(self.id) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+                if save || (key && self.save.is_none()) {
                     let json = self.file_json(st);
                     let path = self.path.clone();
-                    self.save = Some(Task::spawn(ui.ctx(), move || {
+                    let task = Task::spawn(ui.ctx(), move || {
                         let Some(p) = path.or_else(|| rfd::FileDialog::new().add_filter("SQL notebook", &["sqlnb"]).set_file_name("notebook.sqlnb").save_file()) else {
                             return Ok(None);
                         };
                         std::fs::write(&p, json).map_err(|e| DbError::new(format!("{}: {e}", p.display())))?;
                         Ok(Some(p))
-                    }));
+                    });
+                    self.save = Some((self.text_key(), task));
                 }
                 if busy {
                     theme::spinner(ui);
@@ -290,6 +318,8 @@ impl Notebook {
         });
         ui.separator();
         let mut action: Option<(usize, i32)> = None; // (cell, -1 up / 1 down / 0 delete / 2 run)
+        // a run counts cells, and a running cell has to stay to report what it changed
+        let busy = self.waiting.is_some() || self.run_all.is_some() || self.cells.iter().any(|c| c.task.is_some());
         egui::ScrollArea::vertical().id_salt(("nb", self.id)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::CONTENT_PAD, 4)).show(ui, |ui| {
                 let row_h = font * 1.45;
@@ -307,6 +337,9 @@ impl Notebook {
                             theme::spinner(ui);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if busy {
+                                ui.disable();
+                            }
                             if ui.button(icon::TRASH).on_hover_text("Delete cell").clicked() {
                                 action = Some((i, 0));
                             }
@@ -366,11 +399,8 @@ impl Notebook {
             });
         });
         match action {
-            Some((i, 2)) => self.start(i, st),
-            Some((i, 0)) => {
-                self.waiting = None; // it counts cells
-                self.cells.remove(i);
-            }
+            Some((i, 2)) if self.cells[i].task.is_none() && self.waiting.is_none() => self.start(i, st),
+            Some((i, 0)) => _ = self.cells.remove(i),
             Some((i, -1)) if i > 0 => self.cells.swap(i, i - 1),
             Some((i, 1)) if i + 1 < self.cells.len() => self.cells.swap(i, i + 1),
             _ => {}

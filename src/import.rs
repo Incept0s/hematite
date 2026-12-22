@@ -23,7 +23,7 @@ pub fn read(path: &Path, header: bool) -> Result<Source, String> {
     let mut rows = match ext.as_str() {
         "xlsx" | "xlsm" | "xls" | "xlsb" | "ods" => read_sheet(path)?,
         "json" => return read_json(path),
-        _ => read_text(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)?,
+        _ => read_text(&text_of(path)?)?,
     };
     let width = rows.iter().map(Vec::len).max().unwrap_or(0);
     for r in &mut rows {
@@ -35,6 +35,28 @@ pub fn read(path: &Path, header: bool) -> Result<Source, String> {
         (1..=width).map(|i| format!("column_{i}")).collect()
     };
     Ok(Source { cols, rows })
+}
+
+fn text_of(path: &Path) -> Result<String, String> {
+    std::fs::read(path).map(decode).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Text files as spreadsheets write them: UTF-8 or UTF-16 with a mark in front, else Windows-1252.
+fn decode(bytes: Vec<u8>) -> String {
+    /// What the bytes 0x80 to 0x9F stand for.
+    const HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    for (mark, unit) in [([0xFF, 0xFE], u16::from_le_bytes as fn([u8; 2]) -> u16), ([0xFE, 0xFF], u16::from_be_bytes)] {
+        if let Some(b) = bytes.strip_prefix(&mark) {
+            return String::from_utf16_lossy(&b.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect::<Vec<_>>());
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s),
+        Err(e) => {
+            let high: Vec<char> = HIGH.chars().collect();
+            e.as_bytes().iter().map(|&b| if (0x80..0xA0).contains(&b) { high[usize::from(b) - 0x80] } else { b as char }).collect()
+        }
+    }
 }
 
 fn read_text(text: &str) -> Result<Vec<Vec<Cell>>, String> {
@@ -78,7 +100,7 @@ fn read_sheet(path: &Path) -> Result<Vec<Vec<Cell>>, String> {
 
 /// An array of objects; columns are the keys in the order they first appear.
 fn read_json(path: &Path) -> Result<Source, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = text_of(path)?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let items = v.as_array().ok_or("The JSON file must hold an array of objects.")?;
     let mut cols: Vec<String> = Vec::new();
@@ -138,7 +160,11 @@ fn infer(rows: &[Vec<Cell>], col: usize) -> Ty {
         let digits = v.strip_prefix('-').unwrap_or(v);
         !digits.is_empty() && digits.len() <= 18 && digits.chars().all(|c| c.is_ascii_digit())
     };
-    if vals.iter().all(int) {
+    // article and phone numbers: as a number they would lose the start
+    let code = |v: &&str| v.starts_with('+') || (v.len() > 1 && v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit()));
+    if vals.iter().any(code) {
+        Ty::Text(longest)
+    } else if vals.iter().all(int) {
         Ty::Int
     } else if vals.iter().all(|v| v.parse::<f64>().is_ok_and(f64::is_finite)) {
         Ty::Num
@@ -188,7 +214,8 @@ fn col_name(raw: &str, i: usize, d: Dialect) -> String {
 }
 
 pub fn numeric_type(ty: &str) -> bool {
-    let t = ty.to_uppercase();
+    // not the values of enum('print', '1')
+    let t = ty.split('(').next().unwrap_or("").to_uppercase();
     ["NUMBER", "INT", "DEC", "NUMERIC", "FLOAT", "DOUBLE", "REAL", "SERIAL", "BINARY_"].iter().any(|k| t.contains(k))
 }
 
@@ -212,6 +239,30 @@ pub fn insert_sql(target: &str, cols: &[Col], rows: &[Vec<Cell>], d: Dialect) ->
     }
 }
 
+/// Insert a batch of rows. Oracle takes no text literal over 4000 bytes: rows with one go one by one, with binds.
+pub fn insert_rows(db: &mut dyn crate::db::Db, target: &str, cols: &[Col], rows: &[Vec<Cell>], d: Dialect) -> crate::db::R<()> {
+    let long = |v: &Cell| d == Dialect::Oracle && v.as_ref().is_some_and(|v| v.len() > 4000);
+    let (big, small): (Vec<_>, Vec<_>) = rows.iter().cloned().partition(|r| r.iter().any(long));
+    if !small.is_empty() {
+        db.exec(&insert_sql(target, cols, &small, d), &[], 1)?;
+    }
+    let names = cols.iter().map(|c| sql::ident(&c.name, d)).collect::<Vec<_>>().join(", ");
+    for r in &big {
+        let mut binds = Vec::new();
+        let values: Vec<String> = (r.iter().zip(cols).enumerate())
+            .map(|(i, (v, c))| {
+                if !long(v) {
+                    return export::sql_value(v, c, d);
+                }
+                binds.push((format!("v{i}"), v.clone()));
+                format!(":v{i}")
+            })
+            .collect();
+        db.exec(&format!("INSERT INTO {target} ({names}) VALUES ({})", values.join(", ")), &binds, 1)?;
+    }
+    Ok(())
+}
+
 /// Target of one source column in a new table.
 struct NewCol {
     include: bool,
@@ -232,6 +283,8 @@ pub struct ImportDlg {
     table_name: String,
     tables: Option<Task<Vec<(String, bool)>>>,
     table_list: Vec<String>,
+    /// `table_list` is known, even when it is empty.
+    listed: bool,
     target: String,
     target_cols: Option<Task<crate::db::Table>>,
     cols: Vec<Col>,
@@ -259,6 +312,7 @@ impl ImportDlg {
             table_name: String::new(),
             tables: None,
             table_list: Vec::new(),
+            listed: false,
             target: table.unwrap_or_default(),
             target_cols: None,
             cols: Vec::new(),
@@ -268,6 +322,11 @@ impl ImportDlg {
             progress: Arc::new(AtomicUsize::new(0)),
             finished: false,
         }
+    }
+
+    /// Rows are on their way into the database.
+    pub fn busy(&self) -> bool {
+        self.run.is_some()
     }
 
     fn load(&mut self) {
@@ -296,7 +355,9 @@ impl ImportDlg {
     fn map_by_name(&mut self) {
         let Some(src) = &self.src else { return };
         let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-        self.mapping = src.cols.iter().map(|s| self.cols.iter().position(|c| norm(&c.name) == norm(s))).collect();
+        let mut taken = std::collections::HashSet::new();
+        self.mapping =
+            src.cols.iter().map(|s| self.cols.iter().position(|c| norm(&c.name) == norm(s)).filter(|&i| taken.insert(i))).collect();
     }
 
     /// Show the dialog; false once it is closed or the import is done.
@@ -381,6 +442,8 @@ impl ImportDlg {
                                         }
                                         for (j, c) in self.cols.iter().enumerate() {
                                             if ui.selectable_label(current == Some(j), &c.name).clicked() {
+                                                // a table column takes one file column
+                                                self.mapping.iter_mut().filter(|m| **m == Some(j)).for_each(|m| *m = None);
                                                 self.mapping[i] = Some(j);
                                             }
                                         }
@@ -441,7 +504,7 @@ impl ImportDlg {
         // existing tables and the chosen table's columns come from the browsing session
         if !self.new_table
             && self.tables.is_none()
-            && self.table_list.is_empty()
+            && !self.listed
             && let Some(s) = st.meta(&self.conn)
         {
             let schema = self.schema.clone();
@@ -449,6 +512,7 @@ impl ImportDlg {
         }
         if let Some(r) = self.tables.as_mut().and_then(|t| t.poll()) {
             self.tables = None;
+            self.listed = true;
             self.table_list = r.map(|v| v.into_iter().map(|(n, _)| n).collect()).unwrap_or_default();
         }
         if !self.new_table
@@ -546,16 +610,26 @@ impl ImportDlg {
                 Dialect::MySql => drop(db.exec("START TRANSACTION", &[], 1)?),
                 Dialect::Oracle => {}
             }
+            // take everything back, the new table too, so the next try starts clean
+            let undo = |db: &mut dyn crate::db::Db| {
+                let _ = db.rollback();
+                if create.is_some() {
+                    let _ = db.exec(&format!("DROP TABLE {target}"), &[], 1);
+                }
+            };
             let mut done = 0;
             for chunk in rows.chunks(batch) {
-                if let Err(e) = db.exec(&insert_sql(&target, &cols, chunk, d), &[], 1) {
-                    let _ = db.rollback();
+                if let Err(e) = insert_rows(db, &target, &cols, chunk, d) {
+                    undo(db);
                     return Err(DbError::new(format!("Rows {}–{}: {}\nNothing was imported.", done + 1, done + chunk.len(), e.msg)));
                 }
                 done += chunk.len();
                 progress.store(done, Ordering::Relaxed);
             }
-            db.commit()?;
+            if let Err(e) = db.commit() {
+                undo(db);
+                return Err(e);
+            }
             Ok(done)
         }));
     }
@@ -605,6 +679,21 @@ mod tests {
                 Outcome::Count { n, .. } => assert_eq!(n, 3, "{d:?}"),
                 _ => panic!("{d:?}: expected a row count"),
             }
+            // text of any length, and more columns in one batch than a statement of Oracle's may name
+            let long = "ä€".repeat(20_000);
+            let wide = format!("{target}W");
+            let _ = db.exec(&format!("DROP TABLE {wide}"), &[], 1);
+            let text = type_sql(Ty::Text(5000), d);
+            let mut wcols: Vec<Col> = (0..12).map(|i| Col { name: col_name(&format!("n{i}"), i, d), ty: type_sql(Ty::Int, d), numeric: true }).collect();
+            wcols.push(Col { name: col_name("t", 12, d), ty: if d == Dialect::MySql { "LONGTEXT".into() } else { text }, numeric: false });
+            let defs: Vec<String> = wcols.iter().map(|c| format!("{} {}", sql::ident(&c.name, d), c.ty)).collect();
+            db.exec(&format!("CREATE TABLE {wide} ({})", defs.join(", ")), &[], 1).unwrap_or_else(|e| panic!("{d:?}: {}", e.msg));
+            let mut many: Vec<Vec<Cell>> = (0..100).map(|r| (0..12).map(|c| Some((r * c).to_string())).chain([Some("x".into())]).collect()).collect();
+            many[7][12] = Some(long.clone());
+            insert_rows(db.as_mut(), &wide, &wcols, &many, d).unwrap_or_else(|e| panic!("{d:?}: {}", e.msg));
+            let t = db.query(&format!("SELECT {} FROM {wide} ORDER BY LENGTH({0}) DESC", sql::ident(&wcols[12].name, d)), &[]).unwrap();
+            assert_eq!((t.rows.len(), t.rows[0][0].as_ref() == Some(&long)), (100, true), "{d:?}");
+            db.exec(&format!("DROP TABLE {wide}"), &[], 1).unwrap();
             db.commit().unwrap();
             let t = db.query(&format!("SELECT {} FROM {target} ORDER BY {}", sql::ident(&cols[1].name, d), sql::ident(&cols[0].name, d)), &[]).unwrap();
             assert_eq!(t.first_col(), ["O'Neil", "back\\slash", "x, y"], "{d:?}");
@@ -621,6 +710,14 @@ mod tests {
         assert_eq!(infer(&body, 1), Ty::Text(3));
         assert_eq!(infer(&body, 2), Ty::Date);
         assert_eq!(infer(&body, 3), Ty::Timestamp);
+        for code in ["00123", "+43664123"] {
+            assert_eq!(infer(&[vec![Some("7".into())], vec![Some(code.into())]], 0), Ty::Text(code.len()));
+        }
+        assert_eq!(infer(&[vec![Some("0".into())], vec![Some("0.5".into())]], 0), Ty::Num);
+        assert_eq!(decode(b"\xEF\xBB\xBFid".to_vec()), "id");
+        assert_eq!(decode(b"\xFF\xFEi\0d\0".to_vec()), "id");
+        assert_eq!(decode(b"\xFE\xFF\0i\0d".to_vec()), "id");
+        assert_eq!(decode(b"Gr\xF6\xDFe 5 \x80".to_vec()), "Größe 5 €");
         assert_eq!(infer(&[vec![Some("1.5".into())], vec![Some("-2".into())]], 0), Ty::Num);
         assert_eq!(type_sql(Ty::Text(3), Dialect::Oracle), "VARCHAR2(50 CHAR)");
         assert_eq!(col_name("2nd name", 0, Dialect::Oracle), "C_2ND_NAME");

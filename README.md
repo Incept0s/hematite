@@ -191,8 +191,8 @@ and the next run connects again.
 - **New and edit dialogs** for tables, views, indexes and sequences show the
   SQL before it runs.
 - **ER diagram** of a schema (drag, pan, zoom, export as SVG) and **schema
-  compare** between two schemas, which writes the script that makes the target
-  match.
+  compare** between two schemas (columns, keys, indexes, views, code), which
+  writes the script that makes the target match.
 
 ### Debugging and tests (Oracle)
 
@@ -208,6 +208,9 @@ and the next run connects again.
   and, only if you tick that your site is licensed, AWR, ASH and SQL Monitor.
   Save your own queries as reports, shown as a table or chart.
 - **SQL notebooks** (`.sqlnb`): Markdown and SQL cells, results kept in the file.
+- **PDF viewer**: <kbd>Ctrl</kbd>+<kbd>O</kbd> opens a PDF beside the code, for
+  an exercise sheet or a schema; one button switches to the full page and back.
+  Find and copy its text; open PDFs come back after a restart.
 - **Git** for the folder of your worksheet files: status, diff, commit, pull, push.
 - **SQLcl console** for Oracle (Liquibase `lb`, `ddl` and the rest), when
   SQLcl is installed.
@@ -228,7 +231,8 @@ there is one, a notification appears and the top bar shows **Update to …**.
 Click it, or open **Settings → Updates**, and choose **Update now**: Hematite
 downloads the release file for the way it was installed (MSI, app, AppImage,
 tarball, RPM, .deb or Arch package), checks it against the release's
-`SHA256SUMS`, installs it and restarts. Package updates (RPM, .deb, Arch) ask
+`SHA256SUMS`, installs it and restarts, after asking about uncommitted and
+unsaved changes. Package updates (RPM, .deb, Arch) ask
 for your password. **Help → Check for
 updates** checks right away. A copy built from source only reports new versions;
 update it with `git pull` and a new build.
@@ -287,7 +291,7 @@ effects cannot change data.
 
 ## Privacy and security
 
-- **Passwords are never written to disk.** They live in the Keychain, the
+- **Passwords are never written to disk.** The SQL history hides them. They live in the Keychain, the
   Windows Credential Manager or the desktop keyring; the connection file holds everything else.
 - **No telemetry.** Hematite talks to the databases you connect to, to
   oracle.com when you agree to download Instant Client, and to
@@ -297,7 +301,7 @@ effects cannot change data.
   **Settings → Updates**; updates are downloaded only when you click
   **Update now**.
 - **Destructive actions ask first**: dropping objects, ending sessions, closing
-  with uncommitted or unsaved changes. Schema compare scripts leave drops commented out.
+  with uncommitted or unsaved changes or while a statement runs. Schema compare scripts leave drops commented out.
 
 Security issues: see [SECURITY.md](SECURITY.md).
 
@@ -380,6 +384,7 @@ hematite mcp       the same drivers over stdin/stdout for AI tools
 | `~/.config/hematite/reports.json` | Your saved reports |
 | `~/.local/share/hematite/history.jsonl` | SQL history |
 | `~/.local/share/hematite/worksheets.json` | Open worksheets |
+| `~/.local/share/hematite/pdfs.json` | Open PDFs: path and page |
 | `~/.local/share/hematite/instantclient_*` | Downloaded Oracle Instant Client |
 | `~/.local/share/hematite/update` | The last downloaded update |
 
@@ -391,7 +396,7 @@ Instant Client in `%LOCALAPPDATA%\Hematite`.
 
 ## Project status
 
-**0.3.1**. Built and tested against Oracle Database 23ai
+**0.3.2**. Built and tested against Oracle Database 23ai
 Free, PostgreSQL 18 and MySQL 8.4 on Fedora. The Windows and macOS builds are
 made and tested by CI and have not run on a real Windows PC or Mac yet. Intel
 Macs and ARM Windows are not built.

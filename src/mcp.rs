@@ -34,7 +34,7 @@ fn tools() -> Value {
             "required": ["connection", "schema", "name"]}},
         {"name": "query", "description": "Run one read-only SQL query (SELECT, WITH, SHOW, EXPLAIN) and return up to 200 rows as a Markdown table. Writes are refused.",
          "inputSchema": {"type": "object", "properties": {"connection": conn, "sql": {"type": "string"}}, "required": ["connection", "sql"]}},
-        {"name": "explain", "description": "Execution plan of a statement, without running it.",
+        {"name": "explain", "description": "Execution plan of one read-only SQL query, without running it.",
          "inputSchema": {"type": "object", "properties": {"connection": conn, "sql": {"type": "string"}}, "required": ["connection", "sql"]}}
     ])
 }
@@ -61,6 +61,29 @@ fn read_only(stmt: &str, d: Dialect) -> bool {
     let words = sql::leading_words(stmt, d, 1);
     matches!(words.first().map(String::as_str), Some("SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESC" | "DESCRIBE" | "VALUES" | "TABLE"))
         && sql::split(stmt, d).len() <= 1
+}
+
+/// Run `f`, which executes a statement or only plans it, on a single one that only reads.
+fn reading<T>(db: &mut dyn Db, sql: &str, plan: bool, f: impl FnOnce(&mut dyn Db, &str) -> db::R<T>) -> Result<T, String> {
+    let d = db.dialect();
+    let stmt = sql.trim().trim_end_matches(';');
+    if !read_only(stmt, d) {
+        return Err("Only a single read-only statement (SELECT, WITH, SHOW, EXPLAIN) is allowed.".into());
+    }
+    // the database refuses writes inside a read-only transaction, even from functions
+    let begin = match d {
+        // EXPLAIN PLAN never runs the statement, and has to write to PLAN_TABLE
+        Dialect::Oracle if plan => "",
+        Dialect::Oracle => "SET TRANSACTION READ ONLY",
+        Dialect::Postgres => "BEGIN TRANSACTION READ ONLY",
+        Dialect::MySql => "START TRANSACTION READ ONLY",
+    };
+    if !begin.is_empty() {
+        db.exec(begin, &[], 1).map_err(|e| e.msg)?;
+    }
+    let r = f(db, stmt);
+    let _ = db.rollback();
+    r.map_err(|e| e.msg)
 }
 
 fn table_md(t: &db::Table) -> String {
@@ -122,37 +145,15 @@ impl Server {
                 out.push_str(&format!("## DDL\n\n```sql\n{ddl}\n```\n"));
                 Ok(out)
             }
-            "query" => {
-                let sql = s("sql")?;
-                let db = self.db(&s("connection")?)?;
-                let d = db.dialect();
-                let stmt = sql.trim().trim_end_matches(';').to_string();
-                if !read_only(&stmt, d) {
-                    return Err("Only a single read-only statement (SELECT, WITH, SHOW, EXPLAIN) is allowed.".into());
+            "query" => match reading(self.db(&s("connection")?)?.as_mut(), &s("sql")?, false, |db, stmt| db.exec(stmt, &[], MAX_ROWS))? {
+                Outcome::Rows { mut table, more, .. } => {
+                    table.rows.truncate(MAX_ROWS);
+                    let note = if more { format!("\n(first {MAX_ROWS} rows; add a filter or LIMIT for the rest)") } else { String::new() };
+                    Ok(format!("{}{note}", table_md(&table)))
                 }
-                // the database refuses writes inside a read-only transaction, even from functions
-                let begin = match d {
-                    Dialect::Oracle => "SET TRANSACTION READ ONLY",
-                    Dialect::Postgres => "BEGIN TRANSACTION READ ONLY",
-                    Dialect::MySql => "START TRANSACTION READ ONLY",
-                };
-                db.exec(begin, &[], 1).map_err(|e| e.msg)?;
-                let r = db.exec(&stmt, &[], MAX_ROWS);
-                let _ = db.rollback();
-                match r.map_err(|e| e.msg)? {
-                    Outcome::Rows { mut table, more, .. } => {
-                        table.rows.truncate(MAX_ROWS);
-                        let note = if more { format!("\n(first {MAX_ROWS} rows; add a filter or LIMIT for the rest)") } else { String::new() };
-                        Ok(format!("{}{note}", table_md(&table)))
-                    }
-                    _ => Ok("The statement returned no rows.".into()),
-                }
-            }
-            "explain" => {
-                let sql = s("sql")?;
-                let t = self.db(&s("connection")?)?.explain(sql.trim().trim_end_matches(';')).map_err(|e| e.msg)?;
-                Ok(table_md(&t))
-            }
+                _ => Ok("The statement returned no rows.".into()),
+            },
+            "explain" => Ok(table_md(&reading(self.db(&s("connection")?)?.as_mut(), &s("sql")?, true, |db, stmt| db.explain(stmt))?)),
             _ => Err(format!("unknown tool {name}")),
         }
     }
@@ -241,6 +242,18 @@ mod tests {
         let e = call(&mut s, "pg", "with x as (insert into hematite_ro values (1) returning 1) select * from x").unwrap_err();
         assert!(e.contains("read-only"), "{e}");
         assert!(call(&mut s, "my", "select count(*) as n from hematite_ro").unwrap().contains("| n |"));
+        // the plan of a query, and no way from there to a write
+        for name in ["pg", "my"] {
+            let explain = |s: &mut Server, sql: &str| s.call("explain", &json!({"connection": name, "sql": sql}));
+            assert!(explain(&mut s, "select * from hematite_ro;").is_ok());
+            for sql in ["select 1; insert into hematite_ro values (1)", "analyze insert into hematite_ro values (1)", "commit; insert into hematite_ro values (1)"] {
+                assert!(explain(&mut s, sql).is_err(), "{name}: {sql}");
+            }
+            assert!(call(&mut s, name, "select count(*) as n from hematite_ro").unwrap().contains("| 0 |"));
+        }
+        let mut ora = db::connect(&ConnectParams { dialect: Some(Dialect::Oracle), host: "127.0.0.1".into(), port: 1521, service: "FREEPDB1".into(), user: "scott".into(), password: "tiger".into(), ..Default::default() }).unwrap().db;
+        assert!(table_md(&reading(ora.as_mut(), "select * from dual", true, |db, stmt| db.explain(stmt)).unwrap()).contains("DUAL"));
+        assert!(reading(ora.as_mut(), "delete from emp", true, |db, stmt| db.explain(stmt)).is_err());
         let d = s.call("describe", &json!({"connection": "my", "schema": "demo", "name": "hematite_ro"})).unwrap();
         assert!(d.contains("## Columns") && d.contains("CREATE TABLE"), "{d}");
     }

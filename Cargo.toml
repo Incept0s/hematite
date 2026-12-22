@@ -1,6 +1,6 @@
 [package]
 name = "hematite"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "SQL workbench for Oracle, PostgreSQL and MySQL"
 repository = "https://github.com/Incept0s/hematite"
@@ -30,6 +30,8 @@ rust_xlsxwriter = "0.105"
 csv = "1"
 calamine = { version = "0.40", default-features = false, features = ["dates"] }
 egui_plot = "0.39"
+# PDF pages to pictures, pure Rust: no system library to ship
+hayro = "0.10"
 # already in the tree through egui; reads family names of installed fonts
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 

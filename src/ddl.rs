@@ -2,18 +2,22 @@
 //! form turns into SQL that is shown before it runs.
 
 use crate::app::{State, ToastKind};
-use crate::db::{InfoTab, ObjKind, ObjRef, Table, Task};
+use crate::db::{Cell, InfoTab, ObjKind, ObjRef, Table, Task};
 use crate::sql::{self, Dialect};
 use crate::theme;
 use egui::{Align, Layout, RichText};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ColDef {
     pub name: String,
     pub ty: String,
     pub nullable: bool,
     pub default: String,
     pub pk: bool,
+    /// MySQL only, whose MODIFY repeats the whole column: what the form does not show, as it
+    /// stands behind the type (collation, generated expression) and at the end.
+    pub attrs: String,
+    pub tail: String,
 }
 
 #[derive(Debug)]
@@ -36,14 +40,59 @@ impl Form {
 }
 
 fn col_sql(c: &ColDef, d: Dialect) -> String {
-    let mut s = format!("{} {}", sql::ident(c.name.trim(), d), c.ty.trim());
+    let mut s = format!("{} {}{}", sql::ident(c.name.trim(), d), c.ty.trim(), c.attrs);
     if !c.default.trim().is_empty() {
         s.push_str(&format!(" DEFAULT {}", c.default.trim()));
     }
     if !c.nullable {
         s.push_str(" NOT NULL");
     }
+    s.push_str(&c.tail);
     s
+}
+
+/// A default from MySQL's catalog as SQL, empty for none. MySQL gives text without quotes and marks
+/// expressions in `extra`; MariaDB gives SQL.
+pub fn mysql_default(v: &Cell, ty: &str, extra: &str) -> String {
+    let Some(v) = v.as_deref().filter(|v| *v != "NULL") else { return String::new() };
+    let (ty, lower) = (ty.to_lowercase(), v.to_lowercase());
+    let text = ty.contains("char") || ty.contains("text") || ty.starts_with("enum") || ty.starts_with("set");
+    let call = v.ends_with(')') && v.split('(').next().is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let value = v.starts_with("b'") || v.starts_with("0x") || v.parse::<f64>().is_ok() || lower.starts_with("current_timestamp");
+    if extra.contains("DEFAULT_GENERATED") && !lower.starts_with("current_timestamp") {
+        format!("({v})")
+    } else if v.len() > 1 && v.starts_with('\'') && v.ends_with('\'') || call || value && !text {
+        v.to_string()
+    } else {
+        // also text that is empty or looks like a number: '' and '007'
+        sql::literal_in(v, Dialect::MySql)
+    }
+}
+
+/// [`ColDef::attrs`] and [`ColDef::tail`] from comment, extra, expression and collation in MySQL's
+/// catalog, which stand from column `at` on.
+pub fn mysql_rest(t: &Table, r: usize, at: usize) -> (String, String) {
+    let (comment, extra, expr, collation) = (t.text(r, at), t.text(r, at + 1), t.text(r, at + 2), t.text(r, at + 3));
+    let upper = extra.to_uppercase();
+    let mut attrs = String::new();
+    if !collation.is_empty() {
+        attrs.push_str(&format!(" COLLATE {collation}"));
+    }
+    if !expr.is_empty() {
+        let kind = if upper.contains("STORED") || upper.contains("PERSISTENT") { "STORED" } else { "VIRTUAL" };
+        attrs.push_str(&format!(" GENERATED ALWAYS AS ({expr}) {kind}"));
+    }
+    let mut tail = String::new();
+    if upper.contains("AUTO_INCREMENT") {
+        tail.push_str(" AUTO_INCREMENT");
+    }
+    if let Some(at) = upper.find("ON UPDATE ") {
+        tail.push_str(&format!(" {}", &upper[at..]));
+    }
+    if !comment.is_empty() {
+        tail.push_str(&format!(" COMMENT {}", sql::literal_in(comment, Dialect::MySql)));
+    }
+    (attrs, tail)
 }
 
 /// SQL for a form. `orig` holds a table's columns as loaded: then the table
@@ -146,14 +195,17 @@ pub fn alter(t: &str, cols: &[ColDef], orig: &[ColDef], d: Dialect) -> Vec<Strin
 }
 
 /// Column definitions from the Columns info tab (same layout on every database).
-fn cols_from(t: &Table) -> Vec<ColDef> {
+fn cols_from(t: &Table, d: Dialect) -> Vec<ColDef> {
     (0..t.rows.len())
-        .map(|r| ColDef {
+        .map(|r| (r, if d == Dialect::MySql { mysql_rest(t, r, 6) } else { Default::default() }))
+        .map(|(r, (attrs, tail))| ColDef {
             name: t.text(r, 0).to_string(),
             ty: t.text(r, 1).to_string(),
             nullable: t.text(r, 2) != "N",
-            default: t.text(r, 3).trim().to_string(),
+            default: if d == Dialect::MySql { mysql_default(&t.rows[r][3], t.text(r, 1), t.text(r, 7)) } else { t.text(r, 3).trim().to_string() },
             pk: t.text(r, 4) == "PK",
+            attrs,
+            tail,
         })
         .collect()
 }
@@ -185,13 +237,17 @@ impl DdlDlg {
     /// Edit an existing table: its columns load first.
     pub fn alter_table(conn: String, d: Dialect, schema: String, table: String, st: &mut State) -> DdlDlg {
         let mut dlg = DdlDlg::new(conn, d, schema, Form::Table { name: table.clone(), cols: Vec::new(), comment: String::new() });
-        let ctx = st.ctx.clone();
-        if let Some(s) = st.meta(&dlg.conn) {
-            let obj = ObjRef { kind: ObjKind::Table, schema: dlg.schema.clone(), name: table };
-            dlg.load = Some(s.run(&ctx, move |db| db.info(&obj, InfoTab::Columns)));
-        }
         dlg.orig = Some(Vec::new());
+        dlg.load_cols(table, st);
         dlg
+    }
+
+    fn load_cols(&mut self, table: String, st: &mut State) {
+        let ctx = st.ctx.clone();
+        if let Some(s) = st.meta(&self.conn) {
+            let obj = ObjRef { kind: ObjKind::Table, schema: self.schema.clone(), name: table };
+            self.load = Some(s.run(&ctx, move |db| db.info(&obj, InfoTab::Columns)));
+        }
     }
 
     /// Show the dialog; false once it is closed or its SQL ran.
@@ -200,7 +256,7 @@ impl DdlDlg {
             self.load = None;
             match r {
                 Ok(t) => {
-                    let cols = cols_from(&t);
+                    let cols = cols_from(&t, self.d);
                     if let Form::Table { cols: c, .. } = &mut self.form {
                         *c = cols.clone();
                     }
@@ -220,7 +276,17 @@ impl DdlDlg {
                     live.columns.clear();
                     self.done = true;
                 }
-                Err(e) => self.error = Some(e.msg),
+                Err(e) => {
+                    // some of the changes may be made: show the table as it is now
+                    if self.orig.is_some()
+                        && !e.msg.starts_with("Statement 1:")
+                        && let Form::Table { name, .. } = &self.form
+                    {
+                        let table = name.clone();
+                        self.load_cols(table, st);
+                    }
+                    self.error = Some(e.msg);
+                }
             }
         }
         let (d, schema) = (self.d, self.schema.clone());
@@ -290,7 +356,7 @@ impl DdlDlg {
                     });
                     if ui.button("+ Column").clicked() {
                         let ty = TYPES.iter().find(|(td, _)| *td == d).map_or("", |(_, t)| t[0]).to_string();
-                        cols.push(ColDef { name: String::new(), ty, nullable: true, default: String::new(), pk: false });
+                        cols.push(ColDef { ty, nullable: true, ..Default::default() });
                     }
                     if altering {
                         ui.label(RichText::new("Clear a column's name to drop it.").weak());
@@ -389,7 +455,8 @@ impl DdlDlg {
                 None => self.error = Some("Connect first.".into()),
             }
         }
-        open && !self.done
+        // the answer of a running statement still has to be shown
+        (open || self.run.is_some()) && !self.done
     }
 }
 
@@ -398,7 +465,7 @@ mod tests {
     use super::*;
 
     fn c(name: &str, ty: &str, nullable: bool, default: &str, pk: bool) -> ColDef {
-        ColDef { name: name.into(), ty: ty.into(), nullable, default: default.into(), pk }
+        ColDef { name: name.into(), ty: ty.into(), nullable, default: default.into(), pk, ..Default::default() }
     }
 
     /// Create, read back, alter: the read-back form must produce no changes.
@@ -429,7 +496,7 @@ mod tests {
                 db.exec(&s, &[], 1).unwrap_or_else(|e| panic!("{d:?} {s}: {}", e.msg));
             }
             let obj = ObjRef { kind: ObjKind::Table, schema: schema.into(), name: table.into() };
-            let orig = cols_from(&db.info(&obj, InfoTab::Columns).unwrap());
+            let orig = cols_from(&db.info(&obj, InfoTab::Columns).unwrap(), d);
             assert!(alter("t", &orig, &orig, d).is_empty(), "{d:?}: {orig:?}");
             let mut now = orig.clone();
             now[1].nullable = false;
@@ -437,9 +504,79 @@ mod tests {
             for s in alter(&sql::qualified(schema, table, d), &now, &orig, d) {
                 db.exec(&s, &[], 1).unwrap_or_else(|e| panic!("{d:?} {s}: {}", e.msg));
             }
-            let after = cols_from(&db.info(&obj, InfoTab::Columns).unwrap());
+            let after = cols_from(&db.info(&obj, InfoTab::Columns).unwrap(), d);
             assert_eq!((after.len(), after[1].nullable), (3, false), "{d:?}");
             db.exec(&format!("DROP TABLE {}", sql::qualified(schema, table, d)), &[], 1).unwrap();
+        }
+    }
+
+    /// MODIFY keeps what the form does not show.
+    #[test]
+    #[ignore]
+    fn mysql_modify_keeps_the_rest() {
+        let p = crate::db::ConnectParams {
+            dialect: Some(Dialect::MySql),
+            host: "127.0.0.1".into(),
+            port: 3307,
+            service: "demo".into(),
+            user: "demo".into(),
+            password: "demo".into(),
+            ..Default::default()
+        };
+        let mut db = crate::db::mysql::connect(&p).unwrap().db;
+        let _ = db.exec("DROP TABLE hematite_m", &[], 1);
+        db.exec(
+            "CREATE TABLE hematite_m (id INT AUTO_INCREMENT PRIMARY KEY, a VARCHAR(10) DEFAULT 'x''y' COMMENT 'it''s', \
+             b TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, d VARCHAR(40) DEFAULT (UUID()), \
+             e INT GENERATED ALWAYS AS (length(a) + 1) VIRTUAL, f VARCHAR(5) CHARACTER SET latin1 DEFAULT 'q', \
+             g VARCHAR(5) NOT NULL DEFAULT '', h CHAR(3) DEFAULT '007', i ENUM('', 'x') DEFAULT '', j VARCHAR(5), k BIT(2) DEFAULT b'10', \
+             l BINARY(2) DEFAULT 'ab', m DECIMAL(5,2) DEFAULT 1.50, n VARCHAR(30) DEFAULT 'current_timestamp')",
+            &[],
+            1,
+        )
+        .unwrap();
+        let obj = ObjRef { kind: ObjKind::Table, schema: "demo".into(), name: "hematite_m".into() };
+        let orig = cols_from(&db.info(&obj, InfoTab::Columns).unwrap(), Dialect::MySql);
+        let mut now = orig.clone();
+        for (c, ty) in now.iter_mut().zip([
+            "bigint", "varchar(20)", "timestamp", "varchar(50)", "bigint", "varchar(6)", "varchar(6)", "char(4)", "enum('','x','y')", "varchar(6)", "bit(3)", "binary(2)",
+            "decimal(6,2)", "varchar(31)",
+        ]) {
+            c.ty = ty.into();
+        }
+        now[2].nullable = !now[2].nullable;
+        now[11].nullable = false;
+        for s in alter("hematite_m", &now, &orig, Dialect::MySql) {
+            db.exec(&s, &[], 1).unwrap_or_else(|e| panic!("{s}: {}", e.msg));
+        }
+        let ddl = db.ddl(&obj).unwrap();
+        for part in ["AUTO_INCREMENT", "DEFAULT 'x''y' COMMENT 'it''s'", "ON UPDATE CURRENT_TIMESTAMP", "(uuid())", "GENERATED ALWAYS AS", "latin1", "DEFAULT 'q'", "NOT NULL DEFAULT '',\n  `h`",
+            "DEFAULT '007'", "enum('','x','y') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT ''", "DEFAULT NULL,\n  `k` bit(3) DEFAULT b'10'",
+            "`l` binary(2) NOT NULL DEFAULT 'ab'", "`m` decimal(6,2) DEFAULT '1.50'", "DEFAULT 'current_timestamp'"] {
+            assert!(ddl.contains(part), "{part} is missing in {ddl}");
+        }
+        db.exec("DROP TABLE hematite_m", &[], 1).unwrap();
+    }
+
+    /// As MySQL 8.4 and MariaDB 11 give them.
+    #[test]
+    fn mysql_defaults() {
+        for (v, ty, extra, want) in [
+            (None, "varchar(5)", "", ""),
+            (Some("NULL"), "varchar(5)", "", ""), // MariaDB's "none"
+            (Some(""), "varchar(5)", "", "''"),
+            (Some("''"), "varchar(5)", "", "''"),
+            (Some("007"), "char(3)", "", "'007'"),
+            (Some("it's"), "varchar(5)", "", "'it''s'"),
+            (Some("current_timestamp"), "varchar(20)", "", "'current_timestamp'"),
+            (Some("7"), "int", "", "7"),
+            (Some("b'1'"), "bit(1)", "", "b'1'"),
+            (Some("2020-01-01"), "date", "", "'2020-01-01'"),
+            (Some("CURRENT_TIMESTAMP"), "datetime", "DEFAULT_GENERATED", "CURRENT_TIMESTAMP"),
+            (Some("uuid()"), "varchar(40)", "DEFAULT_GENERATED", "(uuid())"),
+            (Some("uuid()"), "varchar(40)", "", "uuid()"),
+        ] {
+            assert_eq!(mysql_default(&v.map(String::from), ty, extra), want, "{v:?} {ty}");
         }
     }
 

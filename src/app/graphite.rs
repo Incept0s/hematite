@@ -3,7 +3,7 @@
 //! command palette (Ctrl+K). Tabs, status bar and dialogs are shared with the
 //! original design.
 
-use super::{Action, App, State, Tab};
+use super::{Action, App, State};
 use crate::db::{ObjKind, ObjRef};
 use crate::store::{self, HistoryItem};
 use crate::theme;
@@ -60,21 +60,53 @@ impl App {
             });
         });
         egui::Panel::left("g_rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(frame(0, 0)).show(ui, |ui| self.rail(ui));
-        if self.s.store.settings.sidebar {
-            egui::Panel::left("g_explorer")
-                .resizable(true)
-                .default_size(296.0)
-                .size_range(200.0..=520.0)
-                .show_separator_line(false)
-                .frame(frame(4, 8))
-                .show(ui, |ui| self.explorer(ui));
-        }
+        self.explorer_panel(ui, frame(4, 8));
         egui::CentralPanel::default().frame(frame(0, 8)).show(ui, |ui| {
             if self.dock.iter_all_tabs().next().is_none() {
                 theme::sheet(ui, ui.max_rect());
             }
             self.dock_ui(ui)
         });
+    }
+
+    /// The explorer slides open and shut. Its edge can be dragged: it stops at
+    /// its least width, half of that further in it is gone, and back out it
+    /// returns.
+    fn explorer_panel(&mut self, ui: &mut egui::Ui, frame: egui::Frame) {
+        const LEAST: f32 = 200.0;
+        let left = ui.available_rect_before_wrap().left();
+        let was = self.s.store.settings.sidebar;
+        let mut open = was;
+        // the time for a hover is too short for something this large to slide
+        let ctx = ui.ctx().clone();
+        let time = ctx.global_style().animation_time;
+        ctx.global_style_mut(|s| s.animation_time = time * 2.5);
+        // while it is shut, a line under the pointer shows where to pull it out
+        let style = ui.style().clone();
+        let edge = if was { Stroke::NONE } else { Stroke::new(2.0, theme::of(ui).accent) };
+        let look = &mut ui.visuals_mut().widgets;
+        (look.hovered.fg_stroke, look.active.fg_stroke) = (edge, edge);
+        egui::Panel::left("g_explorer")
+            .resizable(true)
+            .default_size(296.0)
+            .size_range(LEAST..=520.0)
+            .show_separator_line(false)
+            .frame(frame)
+            .show_collapsible(ui, &mut open, |ui| {
+                ui.set_style(style.clone());
+                self.explorer(ui)
+            });
+        ui.set_style(style);
+        ctx.global_style_mut(|s| s.animation_time = time);
+        // egui shuts it as soon as the pointer is past the least width
+        let dragged = ctx.dragged_id().or(ctx.drag_stopped_id()).is_some();
+        if was && !open && dragged && ctx.pointer_latest_pos().is_some_and(|p| p.x - left > LEAST / 2.0) {
+            open = true;
+        }
+        if open != was {
+            self.s.store.settings.sidebar = open;
+            self.s.store.save_settings();
+        }
     }
 
     fn rail(&mut self, ui: &mut egui::Ui) {
@@ -304,16 +336,17 @@ impl App {
                 pick = Some(c.id.clone());
             }
         }
+        let sheet = self.s.active.and_then(|id| super::sheet_of(&mut self.dock, id));
         if let Some(id) = pick {
-            self.s.connect(&id);
-            if let Some(w) = self.active_sheet() {
-                w.conn = Some(id);
+            if let Some(w) = sheet {
+                w.choose_conn(id, &mut self.s);
             }
             return;
         }
         ui.separator();
         if ui.button("New connection…").clicked() {
             self.open_conn_dialog(None);
+            return;
         }
         let Some(conn) = conn else { return };
         if !connected {
@@ -323,13 +356,8 @@ impl App {
             return;
         }
         let pending = self.s.conns.get(&conn).is_some_and(|l| l.tx_pending);
-        let active = self.s.active;
         let s = &mut self.s;
-        let sheet = self.dock.iter_all_tabs_mut().find_map(|(_, t)| match t {
-            Tab::Sheet(w) if Some(w.id) == active => Some(w),
-            _ => None,
-        });
-        if let Some(w) = sheet.filter(|w| !w.is_running()) {
+        if let Some(w) = sheet.filter(|w| w.running_on().is_none()) {
             let mut own = conn.contains('#');
             let tip = "Run this worksheet in a database session of its own, with its own transaction. Commit or roll back first.";
             let r = ui.add_enabled_ui(!pending, |ui| theme::menu_toggle(ui, &mut own, "Own session", "")).inner;
@@ -486,7 +514,7 @@ impl App {
         let mut out: Vec<Hit> = Vec::new();
         let actions: [(&str, &str, &str, fn(&mut App)); 10] = [
             (icon::FILE_SQL, "New worksheet", "Ctrl+N", |a| a.new_worksheet()),
-            (icon::FOLDER_OPEN, "Open SQL file…", "Ctrl+O", |a| a.s.actions.push(Action::OpenFile)),
+            (icon::FOLDER_OPEN, "Open file…", "Ctrl+O", |a| a.s.actions.push(Action::OpenFile)),
             (icon::NOTEBOOK, "New notebook", "", |a| a.s.actions.push(Action::NewNotebook)),
             (icon::PLUS, "New connection…", "", |a| a.open_conn_dialog(None)),
             (icon::CLOCK_COUNTER_CLOCKWISE, "SQL history", "F8", |a| a.s.history_open = true),

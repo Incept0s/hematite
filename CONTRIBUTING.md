@@ -24,7 +24,7 @@ scripts/macos-bundle.sh   # macOS: Hematite.app in a .dmg
 ```
 
 On Windows, `cargo build --release` gives `target\release\hematite.exe`;
-`wix build packaging/hematite.wxs -d Version=0.3.1` turns it into an MSI
+`wix build packaging/hematite.wxs -d Version=0.3.2` turns it into an MSI
 (WiX 5: `dotnet tool install --global wix --version 5.0.2`). Linux packages:
 `cargo generate-rpm`, `cargo deb --no-build`, `scripts/appimage.sh` and
 `makepkg` in `packaging/arch` (on Arch) after a release build.
@@ -65,6 +65,7 @@ tables, a package, debug rights, utPLSQL). Read a test before running it.
 | `src/import.rs`, `src/export.rs`, `src/copy.rs` | Data import, export, table copy |
 | `src/reports.rs`, `src/chart.rs`, `src/notebook.rs` | Reports, charts, notebooks |
 | `src/diagram.rs`, `src/diff.rs` | ER diagram, schema compare |
+| `src/pdf.rs` | PDF viewer |
 | `src/debugger.rs`, `src/utplsql.rs` | PL/SQL debugger, utPLSQL runner |
 | `src/git.rs`, `src/console.rs`, `src/mcp.rs` | Git panel, SQLcl console, MCP server |
 | `src/store.rs`, `src/theme.rs` | Config files and keyring, colours and shared widgets |
